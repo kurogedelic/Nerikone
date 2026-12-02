@@ -503,7 +503,7 @@ def supervise(limit):
                 proc = subprocess.Popen(cmd + ["--guard-fd=1", "--listen-share"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 data = sock.share(proc.pid)
                 proc.stdin.write(len(data).to_bytes(4, "big") + data)
-                proc.stdin.close()
+                proc.stdin.flush()  # left open: the worker reads it to the end, which comes when this process is gone
                 reports = proc.stdout
             else:
                 r, w = os.pipe()
@@ -561,7 +561,15 @@ def supervise(limit):
 
 
 def _leave_with_parent():
-    """A worker whose supervisor is gone has nobody to serve: leave."""
+    """A worker whose supervisor is gone has nobody to serve: leave. POSIX: the worker is handed to another parent.
+    Windows keeps the old parent's id, so there the supervisor's end of standard input closing is the sign."""
+    if "--listen-share" in sys.argv:
+        try:
+            while sys.stdin.buffer.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass
+        os._exit(0)
     parent = os.getppid()
     while True:
         time.sleep(2)
@@ -587,7 +595,7 @@ if __name__ == "__main__":
             GUARD["dir"] = pathlib.Path(a.split("=", 1)[1])
         if a.startswith("--guard-fd="):
             GUARD["fd"] = int(a.split("=", 1)[1])
-    if GUARD["dir"] is not None:
+    if GUARD["dir"] is not None and "--listen-share" not in sys.argv:
         threading.Thread(target=_leave_with_parent, daemon=True).start()
         if not PUBLIC and not restored and revive(SHARED):
             print(f"guard: document restored ({len(SHARED.doc.features)} steps)", flush=True)
@@ -612,6 +620,7 @@ if __name__ == "__main__":
     if "--listen-share" in sys.argv:  # Windows: the supervisor's socket, sent over standard input
         n = int.from_bytes(sys.stdin.buffer.read(4), "big")
         shared = socket.fromshare(sys.stdin.buffer.read(n))
+        threading.Thread(target=_leave_with_parent, daemon=True).start()  # now standard input only says the supervisor lives
         srv = ThreadingHTTPServer((host, port), H, bind_and_activate=False)
         srv.socket.close()
         srv.socket = shared

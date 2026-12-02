@@ -260,3 +260,19 @@ def test_the_guard_can_be_turned_off():
     finally:
         p.terminate()
         p.wait(10)
+
+
+def test_the_worker_leaves_when_the_supervisor_is_killed():
+    """Killed outright (no chance to stop its worker), the supervisor leaves no server behind."""
+    p, url = _start()
+    v = Visitor(url)
+    v.call("/api/exec", {"cmd": "body.box", "params": {}})
+    p.kill()
+    p.wait(10)
+    for _ in range(50):  # the worker notices within a few seconds
+        try:
+            urllib.request.urlopen(url + "/api/version", timeout=1)
+        except OSError:
+            return
+        time.sleep(0.2)
+    pytest.fail("the worker kept serving after its supervisor was killed")
