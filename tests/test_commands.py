@@ -21,6 +21,7 @@ COVERED = {
     "asm.mate", "asm.group", "asm.move", "var.set", "nurbs.loft", "nurbs.revolve", "nurbs.surface", "nurbs.sweep", "sketch.rect", "sketch.circle", "sketch.polygon",
     "sketch.line", "sketch.path", "sketch.extrude", "sketch.offset", "region.extrude", "file.import",
     "face.hole", "sketch.slot", "sketch.ngon", "sketch.ellipse", "sketch.text",
+    "body.deform", "body.thicken", "body.separate",
 }
 
 
@@ -431,3 +432,62 @@ def test_hole_on_a_side_face_and_refusals():
     c = build(("body.cylinder", {"radius": 5, "height": 10}))
     with pytest.raises(K.BadParams, match="flat"):
         c.execute("face.hole", {"body": "Cylinder1", "at": [5, 0, 0], "radius": 1})
+
+
+
+# ---------------------------------------------------------------- deform, thicken, separate
+
+@pytest.mark.parametrize("kind,amount,volume", [("twist", {"angle": 90}, 640), ("bend", {"angle": 90}, 640), ("taper", {"scale": 0.5}, 16 * 40 * (1 + 0.5 + 0.25) / 3)])
+def test_deform_along_z(kind, amount, volume):
+    d = build(("body.box", {"length": 4, "width": 4, "height": 40}), ("body.deform", {"body": "Box1", "kind": kind, **amount, "axis": "Z"}))
+    assert info(d, "Box1")["volume"] == approx(volume, rel=1e-4)
+    bb = bbox(d, "Box1")
+    if kind == "twist":  # the top square turned 90 degrees: the middle is turned 45, so the corners reach out to 2 * sqrt 2
+        assert bb[1][0] == approx(2 * math.sqrt(2), rel=1e-3) and bb[1][2] == approx(20)
+    if kind == "bend":  # a quarter bend: the bar leaves the axis
+        assert bb[1][0] - bb[0][0] > 20
+
+
+def test_deform_bend_along_x_goes_up_and_refusals():
+    d = build(("body.box", {"length": 40, "width": 4, "height": 4}), ("body.deform", {"body": "Box1", "kind": "bend", "angle": 90, "axis": "X"}))
+    assert bbox(d, "Box1")[1][2] > 20  # toward +Z
+    for bad in ({"kind": "twist", "angle": 0}, {"kind": "taper", "scale": 0}, {"kind": "bend", "angle": 360}):
+        with pytest.raises(K.BadParams):
+            d.execute("body.deform", {"body": "Box1", **bad})
+
+
+def test_thicken_a_surface():
+    d = build(("nurbs.surface", {"thickness": 0, "name": "S"}))
+    assert info(d, "S")["kind"] == "Shell"
+    d.execute("body.thicken", {"body": "S", "thickness": 0.1})
+    i = info(d, "S")
+    assert i["kind"] == "Part" and 1.0 < i["volume"] < 1.3  # about its area (11.5) times 0.1
+    with pytest.raises(K.BadParams):
+        d.execute("body.thicken", {"body": "S", "thickness": 0.1})  # a solid already
+
+
+def test_separate_pieces():
+    d = build(("body.box", {"name": "A"}), ("body.box", {"name": "C", "at": [5, 0, 0]}),
+              ("body.boolean", {"kind": "union", "target": "A", "tools": ["C"]}))
+    assert sorted(d.bodies) == ["A"]
+    d.execute("body.separate", {"body": "A"})
+    assert sorted(d.bodies) == ["A", "A_2"] and bbox(d, "A")[0][0] == approx(-1) and bbox(d, "A_2")[0][0] == approx(4)
+    with pytest.raises(K.BadParams, match="one piece"):
+        d.execute("body.separate", {"body": "A"})
+
+
+def test_audit_refusals():
+    d = build(("body.box", {"length": 20, "width": 20, "height": 10, "at": [0, 0, 5]}))
+    with pytest.raises(K.BadParams, match="nothing would be left"):
+        d.execute("face.hole", {"body": "Box1", "at": [0, 0, 10], "radius": 50})
+    with pytest.raises(K.BadParams, match="nothing would be left"):
+        d.execute("face.hole", {"body": "Box1", "at": [0, 0, 10], "radius": 2, "kind": "countersink", "head_radius": 40})
+    assert info(d, "Box1")["volume"] == approx(4000)
+    with pytest.raises(K.BadParams, match="whole number"):
+        d.execute("sketch.ngon", {"sides": 6.7})
+    with pytest.raises(K.BadParams, match="whole number"):
+        d.execute("body.pattern", {"body": "Box1", "count": 2.5})
+    with pytest.raises(K.BadParams, match="too thin"):
+        d.execute("sketch.ellipse", {"x_radius": 1e6, "y_radius": 1e-6})
+    with pytest.raises(K.BadParams, match="text:"):
+        d.execute("sketch.text", {"text": "Ab", "size": 1e-6})

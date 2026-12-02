@@ -118,6 +118,8 @@ def coerce(cmd: Command, params: dict) -> dict:
                 if not math.isfinite(v):
                     raise BadParams("non-finite")
             elif p.type == "int":
+                if isinstance(v, bool) or (isinstance(v, float) and v != int(v)):
+                    raise BadParams("must be a whole number")
                 v = int(v)
             elif p.type == "bool":
                 v = bool(v)
@@ -470,6 +472,8 @@ def _sngon(B, p):
          [*PLANE, P("x", "float", 0), P("y", "float", 0), P("x_radius", "float", 1, "", 1e-6), P("y_radius", "float", 0.5, "", 1e-6),
           P("angle", "float", 0, "turn in degrees", -360, 360)], creates=True)
 def _sell(B, p):
+    if min(p["x_radius"], p["y_radius"]) < 1e-6 * max(p["x_radius"], p["y_radius"]):
+        raise BadParams("the ellipse is too thin: one radius is less than a millionth of the other")
     sk = sm.Ellipse(p["x_radius"], p["y_radius"], rotation=p["angle"])
     B[p["name"]] = _region(sk.translate(p["x"], p["y"], 0).on(_plane(p)), p)
 
@@ -493,7 +497,7 @@ def _stext(B, p):
             break
         except Exception as e:  # noqa: BLE001 - a missing glyph comes as ValueError here and as a JavaScript error in the browser
             msg = str(e).strip().splitlines()[-1] if str(e).strip() else type(e).__name__
-            if "glyph" not in msg:
+            if "no glyph for" not in msg:
                 raise BadParams(f"text: {msg[:200]}") from None
     if sk is None:
         raise BadParams("no font here has a letter for a character in this text (the browser version has Latin letters only; "
@@ -1299,6 +1303,88 @@ def _turn(part, pivot, a, b):
     return part.rotate(sm.Axis(tuple(pivot), (cross[0] / n, cross[1] / n, cross[2] / n)), angle)
 
 
+_AXES = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+
+
+@command("body.deform", "Deform", "Modify",
+         "Bend, twist or taper a body along one of the axes X / Y / Z through its centre, over its whole length. "
+         "twist: `angle` degrees between its two ends. taper: the far end scaled by `scale` (0.5 halves it). "
+         "bend: `angle` degrees, like a bar bent over a mandrel (toward +Z, or toward +X for a body along Z); "
+         "`radius` sets the bend radius (0: the bend runs over the whole length).",
+         [P("body", "body", ""), P("kind", "enum", "twist", options=["twist", "taper", "bend"]), P("axis", "enum", "Z", options=["X", "Y", "Z"]),
+          P("angle", "float", 45, "twist / bend: degrees"), P("scale", "float", 0.5, "taper: the far end's scale"),
+          P("radius", "float", 0, "bend: radius (0: over the whole length)", 0)])
+def _deform(B, p):
+    b = _body(B, p["body"], SOLIDS)
+    bb = b.bbox()
+    lo, hi = tuple(bb.min), tuple(bb.max)
+    c = tuple((a + z) / 2 for a, z in zip(lo, hi))
+    i = "XYZ".index(p["axis"])
+    d = _AXES[p["axis"]]
+    axis = sm.Axis(c, d)
+    start, end = lo[i] - c[i], hi[i] - c[i]
+    if end - start < 1e-9:
+        raise BadParams(f"the body has no length along {p['axis']}")
+    a = p["scale"] if p["kind"] == "taper" else p["angle"]
+    try:
+        if p["kind"] == "twist":
+            if abs(a) < 1e-9 or abs(a) > 3600:
+                raise BadParams("twist: the angle must be between -3600 and 3600 degrees, and not 0")
+            out = b.twist(a, axis=axis, start=start, end=end)
+        elif p["kind"] == "taper":
+            if a <= 0 or a > 100:
+                raise BadParams("taper: the scale must be more than 0 and at most 100 (1 changes nothing)")
+            out = b.taper(a, axis=axis, start=start, end=end)
+        else:
+            if abs(a) < 1e-9 or abs(a) >= 360:
+                raise BadParams("bend: the angle must not be 0 and less than 360 degrees")
+            up = (0.0, 0.0, 1.0) if p["axis"] != "Z" else (1.0, 0.0, 0.0)
+            normal = (d[1] * up[2] - d[2] * up[1], d[2] * up[0] - d[0] * up[2], d[0] * up[1] - d[1] * up[0])
+            plane = sm.Plane(c, d, normal)
+            kw = {"radius": p["radius"]} if p["radius"] > 0 else {"start": start, "end": end}
+            out = b.bend(a, plane=plane, **kw)
+    except BadParams:
+        raise
+    except (sm.ModelingError, ValueError) as e:
+        raise BadParams(f"{p['kind']}: the kernel could not deform this body ({e}); try a smaller amount") from None
+    B[p["body"]] = out
+
+
+@command("body.thicken", "Thicken", "Modify",
+         "Turn a surface body into a solid `thickness` thick: grown along its face normals (a negative thickness the other "
+         "way), or `both` ways, half to each side.",
+         [P("body", "body", ""), P("thickness", "float", 0.1, "", -1e6, 1e6), P("both", "bool", False, "half to each side")])
+def _thicken(B, p):
+    b = _body(B, p["body"], (sm.Shell,))
+    if abs(p["thickness"]) < 1e-9:
+        raise BadParams("thickness must not be 0")
+    try:
+        B[p["body"]] = b.thicken(p["thickness"], both=p["both"])
+    except (sm.ModelingError, ValueError) as e:
+        raise BadParams(f"cannot thicken this surface by {p['thickness']} (curvature too tight, or it crosses itself): "
+                        f"use a smaller thickness ({e})") from None
+
+
+@command("body.separate", "Separate", "Modify",
+         "Split a body made of pieces that do not touch into one body per piece: the first piece keeps the name, the "
+         "others are named after it (Body_2, Body_3 ...).",
+         [P("body", "body", "")])
+def _separate(B, p):
+    b = _body(B, p["body"], (sm.Part,))
+    pieces = list(b.solids())
+    if len(pieces) < 2:
+        raise BadParams("this body is one piece already")
+    if len(pieces) > 500:
+        raise BadParams("too many pieces (more than 500)")
+    pieces.sort(key=lambda s: tuple(round(x, 9) for x in s.bbox().min))
+    names = [p["body"]] + [f"{p['body']}_{i}" for i in range(2, len(pieces) + 1)]
+    taken = [n for n in names[1:] if n in B]
+    if taken:
+        raise BadParams(f"a body named {taken[0]} exists already: rename it first")
+    for n, s in zip(names, pieces):
+        B[n] = s
+
+
 @command("face.hole", "Hole", "Modify",
          "Drill a round hole into a flat face at `at`, square to it: through the body (depth 0) or `depth` deep. "
          "`kind`: simple, counterbore (a wider, flat-bottomed recess of `head_radius` and `head_depth` at the top) or "
@@ -1339,6 +1425,8 @@ def _hole(B, p):
         raise BadParams(f"the hole could not be cut here: {e}") from None
     if abs(out.volume - b.volume) < 1e-12:
         raise BadParams("the hole misses the body")
+    if out.volume < 1e-9 * b.volume or not list(out.faces()):
+        raise BadParams("the hole is larger than the body: nothing would be left")
     B[p["body"]] = out
 
 
@@ -1522,13 +1610,30 @@ class Document:
         return d
 
     def load_json(self, d):
-        for h, b in d.get("blobs", {}).items():
-            BLOBS[h] = base64.b64decode(b)
         if not isinstance(d, dict) or not isinstance(d.get("features"), list):
             raise BadParams("not a Nerikone document")
+        feats = []
+        for f in d["features"]:  # hostile files: every step needs a known shape, or the file is refused as a whole
+            if not (isinstance(f, dict) and isinstance(f.get("id"), int) and not isinstance(f.get("id"), bool)
+                    and isinstance(f.get("cmd"), str) and isinstance(f.get("params"), dict)):
+                raise BadParams("not a Nerikone document (a step is malformed)")
+            f = copy.deepcopy(f)  # our own copy: later edits must not reach into the caller's data
+            if f["cmd"] in COMMANDS and COMMANDS[f["cmd"]].creates and not str(f["params"].get("name") or "").strip():
+                f["params"]["name"] = f"Body{f['id']}"  # a step that makes a body needs a name for it
+            feats.append(f)
+        if len({f["id"] for f in feats}) != len(feats):
+            raise BadParams("not a Nerikone document (two steps share an id)")
+        blobs = d.get("blobs", {})
+        if not isinstance(blobs, dict):
+            raise BadParams("not a Nerikone document (blobs)")
+        for h, b in blobs.items():
+            try:
+                BLOBS[str(h)] = base64.b64decode(b)
+            except (ValueError, TypeError):
+                raise BadParams("not a Nerikone document (a stored file is damaged)") from None
         self._push_undo()
         self.units = d.get("units") if d.get("units") in UNITS else "mm"
-        self.features = d["features"]
+        self.features = feats
         self.next_id = max([f["id"] for f in self.features] + [0]) + 1
         self.rebuild(0)
 
@@ -1568,7 +1673,7 @@ class Document:
         """Run step `f` on `bodies`. With `record`, the faces and edges it picks are kept in f["refs"] (see face_at)."""
         out = _state(bodies)
         if not f.get("suppressed"):
-            cmd = COMMANDS[f["cmd"]]
+            cmd = COMMANDS.get(f["cmd"]) or _unknown(f["cmd"])
             params = f["params"]
             # steps saved before a parameter existed run with its default (documents stay readable as commands grow)
             if any(q.name not in params for q in cmd.params):
@@ -1672,7 +1777,7 @@ class Document:
         i = self._index(fid)
         f = copy.deepcopy(self.features[i])
         if params is not None:
-            cmd = COMMANDS[f["cmd"]]
+            cmd = COMMANDS.get(f["cmd"]) or _unknown(f["cmd"])
             f["params"] = coerce(cmd, {**f["params"], **params})
         if suppressed is not None:
             f["suppressed"] = bool(suppressed)
@@ -1726,7 +1831,7 @@ class Document:
         """Bodies as they would be with feature `fid`'s params changed (nothing is stored)."""
         i = self._index(fid)
         f = copy.deepcopy(self.features[i])
-        f["params"] = coerce(COMMANDS[f["cmd"]], {**f["params"], **params})
+        f["params"] = coerce(COMMANDS.get(f["cmd"]) or _unknown(f["cmd"]), {**f["params"], **params})
         bodies = self.states[i - 1] if i else {}
         for g in [f] + self.features[i + 1:]:
             try:
@@ -1753,7 +1858,7 @@ class Document:
 
     def summary(self):
         before = lambda i: getattr(self.states[i - 1], "vars", {}) if 0 < i <= len(self.states) else {}  # noqa: E731
-        return {"features": [{**f, "label": COMMANDS[f["cmd"]].label, "error": self.errors.get(f["id"]),
+        return {"features": [{**f, "label": COMMANDS[f["cmd"]].label if f["cmd"] in COMMANDS else f["cmd"], "error": self.errors.get(f["id"]),
                               **({"solved": s} if (s := sketch_solution(f, before(i))) else {})}
                              for i, f in enumerate(self.features)],
                 "bodies": {n: {**body_info(b), **self._appearance(n)} for n, b in self.bodies.items()},
@@ -1761,7 +1866,7 @@ class Document:
 
 
 def _unknown(cid):
-    raise BadParams(f"unknown command '{cid}' (see list_commands)")
+    raise BadParams(f"unknown command '{cid}' (see list_commands; a document saved by a newer version may use commands this one lacks)")
 
 
 def _v(v):

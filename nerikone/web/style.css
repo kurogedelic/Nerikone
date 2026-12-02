@@ -396,7 +396,7 @@ button:hover .pic,.mi:hover .pic{color:var(--acc)}
 button:disabled:hover .pic{color:inherit}
 
 /* thumbnails in the add menu */
-#menu .mgrid{display:grid;grid-template-columns:repeat(3,76px);gap:4px;padding:2px 4px 6px}
+#menu .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:4px;padding:2px 4px 6px}
 #menu .mi.tile{flex-direction:column;justify-content:center;gap:6px;height:72px;padding:6px 2px;border-radius:12px;text-align:center}
 #menu .mi.tile .pic,#menu .mi.tile .ti{font-size:30px;color:var(--fg)}
 #menu .mi.tile:hover .pic,#menu .mi.tile.hl .pic{color:var(--acc)}

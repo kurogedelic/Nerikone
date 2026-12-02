@@ -291,3 +291,38 @@ def test_example_house_opens_and_follows_its_variables():
     h = next(f for f in d.features if f["cmd"] == "var.set" and f["params"]["var"] == "H")
     d.update(h["id"], {"value": 3.0})
     assert not d.errors and d.bodies["Slab"].bbox().max.z == approx(3.2)
+
+
+# ---------------------------------------------------------------- found by a hostile audit
+
+def test_loading_does_not_share_data_with_the_caller():
+    """A document keeps its own copy of what it loads: steps run afterwards must not appear in the caller's data."""
+    state = build(("body.box", {})).to_json()
+    d = K.Document()
+    d.load_json(state)
+    d.execute("body.box", {"at": [5, 0, 0]})
+    d.update(1, {"length": 9})
+    assert len(state["features"]) == 1 and state["features"][0]["params"]["length"] != 9
+
+
+def test_a_file_from_a_newer_version_still_opens():
+    d = K.Document()
+    d.load_json({"features": [{"id": 1, "cmd": "body.future", "params": {}}, {"id": 2, "cmd": "body.box", "params": {}}]})
+    s = d.summary()
+    assert [f["cmd"] for f in s["features"]] == ["body.future", "body.box"]
+    assert "unknown command" in s["features"][0]["error"] and s["features"][1]["error"] is None
+    assert list(d.bodies) == ["Body2"]  # a step without a name for its body gets one
+    with pytest.raises(K.BadParams):
+        d.update(1, {"x": 1})
+    with pytest.raises(K.BadParams):
+        d.preview_update(1, {"x": 1})
+
+
+@pytest.mark.parametrize("junk", [{"features": [1]}, {"features": [{"id": 1}]}, {"features": [{"id": "1", "cmd": "body.box", "params": {}}]},
+                                  {"features": [{"id": 1, "cmd": "body.box", "params": {}}, {"id": 1, "cmd": "body.box", "params": {}}]},
+                                  {"features": [], "blobs": [1]}, {"features": [{"id": 1, "cmd": "body.box", "params": []}]}])
+def test_load_refuses_malformed_steps(junk):
+    d = build(("body.box", {}))
+    with pytest.raises(K.BadParams):
+        d.load_json(junk)
+    assert list(d.bodies) == ["Box1"]  # the open document is untouched

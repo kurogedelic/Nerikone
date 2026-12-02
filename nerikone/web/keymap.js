@@ -16,7 +16,7 @@ export const DEFAULT_KEYMAP = {
   'view.left': ['Mod+Numpad3'], 'view.top': ['Numpad7', 'Alt+7'], 'view.bottom': ['Mod+Numpad7'],
   'view.iso': ['Numpad0', 'Alt+0'], 'view.ortho': ['Numpad5', 'Alt+5'], 'view.frame': ['Home', 'Period', 'NumpadDecimal'],
   'view.shading': ['Z'], 'view.render': ['Shift+Z'],
-  'hide.selected': ['H'], 'hide.unhide': ['Alt+H'],
+  'hide.selected': ['H'], 'hide.unhide': ['Alt+H'], 'hide.others': ['Shift+H'], 'view.zebra': ['Alt+Z'],
   'panel.toolbar': ['T'], 'panel.side': ['Shift+N'], 'panel.inspector': ['N', 'F9'], 'panel.console': ['Backquote'],
   'history.undo': ['Mod+Z'], 'history.redo': ['Shift+Mod+Z', 'Mod+Y'], 'command.repeat': ['Shift+R'],
   'command.palette': ['F3', 'Space', 'Slash'],

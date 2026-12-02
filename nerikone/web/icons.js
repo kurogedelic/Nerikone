@@ -16,6 +16,7 @@ export const FK = {
   rectangle: 'rectangle', polygon: 'polygon', fit: 'fit', move: 'move', rotate: 'rotate', scale: 'resize',
   facemove: 'move_vertical', push: 'push_pull', shell: 'shell', fillet: 'fillet', chamfer: 'chamfer',
   mate: 'mate', group: 'group', variable: 'variable', parts_list: 'parts_list',
+  deform: 'deform', thicken: 'thicken', separate: 'separate', zebra: 'zebra',
   hole: 'hole', slot: 'slot', ngon: 'hexagon', ellipse: 'ellipse', text: 'text',
   union: 'union', cut: 'difference', intersect: 'intersect', palette: 'palette', bucket: 'bucket', offset: 'offset',
   mirror: 'mirror', pattern: 'pattern', split: 'split', section: 'section', measure: 'measure', workplane: 'work_plane', sweep: 'sweep',
@@ -37,6 +38,7 @@ export const ICONS = {
   // modify
   push: 'arrow-bar-to-up', facemove: 'arrows-move-vertical', select: 'pointer', fillet: 'border-radius', chamfer: 'border-corners', shell: 'box-model',
   mate: 'link', group: 'packages', variable: 'variable', parts_list: 'list-details',
+  deform: 'ripple', thicken: 'stack', separate: 'arrows-split', zebra: 'brand-zalando',
   hole: 'circle-dot', slot: 'pill', ngon: 'hexagon', ellipse: 'oval', text: 'typography',
   union: 'layers-union', cut: 'layers-subtract', intersect: 'layers-intersect',
   move: 'arrows-move', rotate: 'rotate', scale: 'resize', duplicate: 'box-multiple', trash: 'trash', import: 'file-import',
@@ -77,6 +79,6 @@ export const CMD_ICON = {
   'body.boolean': 'union', 'body.transform': 'move', 'body.duplicate': 'duplicate', 'body.delete': 'trash',
   'file.import': 'import', 'face.split': 'pencil', 'dim.add': 'dimension', 'edge.move': 'move', 'sketch.line': 'pencil', 'hole.fill': 'surface', 'sketch.path': 'pencil', 'sketch.polygon': 'polygon', 'sketch.rect': 'rectangle', 'sketch.circle': 'circle', 'sketch.offset': 'offset',
   'body.mirror': 'mirror', 'body.pattern': 'pattern', 'body.split': 'split', 'nurbs.sweep': 'sweep', 'body.offset': 'scale', 'face.draft': 'perspective', 'body.section': 'section',
-  'region.extrude': 'push', 'face.extrude': 'push', 'face.hole': 'hole', 'sketch.slot': 'slot', 'sketch.ngon': 'ngon', 'sketch.ellipse': 'ellipse', 'sketch.text': 'text',
+  'region.extrude': 'push', 'face.extrude': 'push', 'face.hole': 'hole', 'body.deform': 'deform', 'body.thicken': 'thicken', 'body.separate': 'separate', 'sketch.slot': 'slot', 'sketch.ngon': 'ngon', 'sketch.ellipse': 'ellipse', 'sketch.text': 'text',
 };
 export const cmdIcon = (f) => f.cmd === 'body.boolean' ? (f.params?.kind || 'union') : (CMD_ICON[f.cmd || f] || 'box');

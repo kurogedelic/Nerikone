@@ -1632,7 +1632,7 @@ class Interp:
                     sk = sm.Text(line, cap, align=(ax, ay), spacing=(spacing - 1) * 0.8 * size, **({"font": f} if f is not None else {}))
                     break
                 except Exception as e:  # noqa: BLE001 - the browser build reports a missing glyph as a JavaScript error
-                    if "glyph" not in str(e):
+                    if "no glyph for" not in str(e):
                         raise ScadError(f"text: {str(e).strip().splitlines()[-1][:200]}") from None
             # still none: a character no font here has; the pixel font draws the text
             if sk is not None:

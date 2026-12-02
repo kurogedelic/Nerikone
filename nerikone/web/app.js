@@ -99,16 +99,28 @@ const snapOn = k => (S.snap.on && S.snap[k]) !== !!S.ctrlKey;
 const roundTo = (v, st) => st > 0 ? Math.round(v / st) * st : v;
 // the grid: fine lines every snap step, strong lines every 10 steps
 const grid = new T.Group(); grid.rotation.x = Math.PI / 2; scene.add(grid);
+let gridReach = 0, gridMajors = 10; // how far the model reaches from the origin (set by fitGrid), and the strong squares across the grid
 function buildGrid() {
   grid.clear();
-  const st = snapCfg.step, size = st * 100;
+  // strong lines every 10 snap steps; the grid is 10 of those squares across, or as many as it takes to lie under the whole model
+  const st = snapCfg.step, cell = st * 10;
+  gridMajors = Math.min(400, Math.max(10, 2 * Math.ceil(gridReach * 1.25 / cell)));
+  const size = cell * gridMajors, fineN = gridMajors * 10 <= 600 ? gridMajors * 10 : gridMajors; // very many fine lines: only the strong ones
   const light = document.documentElement.dataset.theme === 'light';
-  const fine = new T.GridHelper(size, 100, light ? 0xd5d8de : 0x2c2e33, light ? 0xd5d8de : 0x2c2e33), major = new T.GridHelper(size, 10, light ? 0xb4b9c2 : 0x55585f, light ? 0xc3c7cf : 0x45484e);
+  const fine = new T.GridHelper(size, fineN, light ? 0xd5d8de : 0x2c2e33, light ? 0xd5d8de : 0x2c2e33), major = new T.GridHelper(size, gridMajors, light ? 0xb4b9c2 : 0x55585f, light ? 0xc3c7cf : 0x45484e);
   fine.material.transparent = true; fine.material.opacity = 0.7; fine.position.y = -1e-4;
   // the grid writes no depth, so the axis lines lying in the same plane draw over it instead of flickering with it
   for (const g of [fine, major]) { g.material.depthWrite = false; g.renderOrder = -2; }
   grid.add(fine, major);
   buildAxes(size / 2);
+}
+// The grid follows the model: rebuilt when the model outgrows it (or shrinks well inside it)
+function fitGrid() {
+  const b = S.doc?.bodies || {}; let reach = 0;
+  for (const x of Object.values(b)) if (x.bbox) for (const c of x.bbox) reach = Math.max(reach, Math.abs(c[0]), Math.abs(c[1]));
+  gridReach = reach;
+  const want = Math.min(400, Math.max(10, 2 * Math.ceil(reach * 1.25 / (snapCfg.step * 10))));
+  if (want !== gridMajors) buildGrid();
 }
 const axesLines = new T.Group(); scene.add(axesLines);
 function buildAxes(half) { // X and Y run as far as the grid does, 2 px wide and at full strength (fat lines: plain ones are 1 px)
@@ -169,6 +181,13 @@ const faceMat = c => new T.MeshStandardMaterial({color: c, roughness: 0.5, metal
 const M = {base: faceMat(0x9aa7bd), mesh: faceMat(0xb8a68a), hover: faceMat(0xffd27f), sel: faceMat(0xffc933),
   edge: new T.LineBasicMaterial({color: 0x15171a}), edgeHover: new T.LineBasicMaterial({color: 0xffd27f}), edgeSel: new T.LineBasicMaterial({color: 0xffc933})};
 M.mesh.flatShading = true;
+// Zebra stripes: bands of light reflected from a striped sky. Where two faces meet smoothly the bands run on unbroken;
+// a kink in them shows a crease, a jump a gap in the curvature.
+const zebraMat = (c1, c2) => new T.ShaderMaterial({side: T.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  uniforms: {a: {value: new T.Color(c1)}, b: {value: new T.Color(c2)}},
+  vertexShader: 'varying vec3 vN; varying vec3 vP; void main() { vN = normalize(mat3(modelMatrix) * normal); vec4 w = modelMatrix * vec4(position, 1.0); vP = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+  fragmentShader: 'uniform vec3 a; uniform vec3 b; varying vec3 vN; varying vec3 vP; void main() { vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n; vec3 v = normalize(vP - cameraPosition); vec3 r = reflect(v, n); float t = atan(r.z, length(r.xy)) * 14.0; float s = smoothstep(0.42, 0.58, abs(fract(t / 3.14159) * 2.0 - 1.0)); gl_FragColor = vec4(mix(a, b, s) * (0.55 + 0.45 * abs(dot(n, v))), 1.0); }'});
+M.zebra = zebraMat(0x101214, 0xf2f2f2); M.zebraSel = zebraMat(0x3a2a00, 0xffd27f);
 // sketch regions: translucent blue, pulled towards the camera so they show on top of the face they were drawn on
 M.region = new T.MeshBasicMaterial({color: 0x4fc3f7, transparent: true, opacity: 0.45, side: T.DoubleSide, depthWrite: false,
   polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2});
@@ -273,7 +292,7 @@ function applyState(d) {
   S.sel.bodies = S.sel.bodies.filter(b => names.includes(b));
   for (const h of [...S.hidden]) if (!names.includes(h)) S.hidden.delete(h);
   if (S.feature && !S.doc.features.some(f => f.id === S.feature)) S.feature = null;
-  renderPanels(); applySection(); autosave(); drawDims();
+  fitGrid(); renderPanels(); applySection(); autosave(); drawDims();
 }
 
 // ------------------------------------------------------------------ cameras and views
@@ -359,6 +378,7 @@ function refresh() {
     }
     const hov = h && ((h.kind === 'face' && h.body === u.body && h.fi === u.fi) || (h.kind === 'body' && h.body === u.body));
     m.material = u.region ? (isSelFace(u) || hov ? M.regionHi : M.region)
+      : S.zebra && !u.mesh ? (isSelFace(u) || hov ? M.zebraSel : M.zebra)
       : isSelFace(u) ? M.sel : hov ? M.hover : u.color ? colorMat(u.color) : u.mesh ? M.mesh : M.base;
     if (u.region) m.renderOrder = 2; // drawn after (in front of) the face it lies on
   }
@@ -444,6 +464,15 @@ function preview(url, body) {
 
 // Kernel messages are precise but long; show a short Japanese hint first (the full text stays in the console).
 const HINTS = [
+  [/unknown command/, 'この版にないコマンドです（新しい版で保存したファイルかもしれません）'],
+  [/nothing would be left/, '穴がボディより大きく、何も残りません。半径を小さくしてください'],
+  [/must be a whole number/, '整数で入力してください'],
+  [/ellipse is too thin/, '楕円が細すぎます'],
+  [/this body is one piece already/, 'このボディは 1 つの塊なので、分けられません'],
+  [/a body named .* exists already/, '同じ名前のボディがあるため分けられません。先に名前を変えてください'],
+  [/cannot thicken this surface/, 'この厚みでは作れませんでした。厚みを小さくしてください'],
+  [/could not deform this body/, 'この形はその量では変形できませんでした。量を小さくするか、軸を変えてください'],
+  [/has no length along/, 'その軸の方向に長さがないため、変形できません'],
   [/a hole starts on a flat face/, '穴は平らな面にあけてください'],
   [/head radius must be larger/, '頭の半径は穴の半径より大きくしてください'],
   [/counterbore must be shallower/, '座ぐりは穴より浅くしてください'],
@@ -1017,7 +1046,15 @@ A('view.frame', '選択部分を画面に合わせる', '表示', () => frame(se
 A('view.shading', 'シェーディングを切り替え', '表示', () => { setRender(false); S.shading = SHADING[(SHADING.indexOf(S.shading) + 1) % 3]; applyShading(); refresh(); renderTop(); });
 A('view.render', 'レンダー表示', '表示', () => setRender(!S.render));
 A('hide.selected', '選択を隠す', '表示', () => { for (const n of selBodies()) S.hidden.add(n); clearSel(); buildVis(); });
-A('hide.unhide', 'すべて表示', '表示', () => { S.hidden.clear(); buildVis(); });
+A('hide.unhide', 'すべて表示', '表示', () => { S.hidden.clear(); S.isolated = null; buildVis(); });
+// Hide everything but the selection, and back: work on one part without the others in the way
+A('hide.others', '選択以外を隠す / 戻す', '表示', () => {
+  if (S.isolated) { S.hidden = new Set(S.isolated); S.isolated = null; buildVis(); toast('隠したボディを元に戻しました'); return; }
+  const keep = new Set(selBodies()); if (!keep.size) return toast('残すボディを選択してください');
+  S.isolated = new Set(S.hidden); for (const n of Object.keys(S.doc.bodies)) if (!keep.has(n)) S.hidden.add(n);
+  buildVis(); frame([...keep]); toast('選択以外を隠しました（もう一度で元に戻ります）');
+});
+A('view.zebra', 'ゼブラ表示（面のつながりを見る）', '表示', () => { S.zebra = !S.zebra; refresh(); renderTop(); toast(S.zebra ? 'ゼブラ表示: 縞が途切れる所は、面がなめらかにつながっていません' : 'ゼブラ表示: オフ'); });
 A('panel.toolbar', 'ツールバーを表示', '表示', () => { document.body.classList.toggle('no-tools'); savePanes(); });
 // The right column stacks three panels (items / info / history). A click on a title folds one away; the panel buttons
 // open or fold that panel. Which are folded, their heights and the column's width are remembered.
@@ -1167,8 +1204,10 @@ function viewMenu(e) {
     {icon: 'fit', label: '画面に合わせる', key: K('view.frame'), run: () => frame(selBodies())},
     null,
     {icon: S.section ? 'check' : 'section', label: '断面表示', key: K('view.section'), run: () => run('view.section')},
+    {icon: S.zebra ? 'check' : 'zebra', label: 'ゼブラ表示（面のつながりを見る）', key: K('view.zebra'), run: () => run('view.zebra')},
     {icon: S.workPlane ? 'check' : 'workplane', label: '作業平面を設定…', run: () => run('plane.set')},
     ...(S.workPlane ? [{icon: 'blank', label: '作業平面を地面に戻す', run: () => run('plane.clear')}] : []),
+    {icon: 'eye-off', label: '選択以外を隠す / 戻す', key: K('hide.others'), run: () => run('hide.others')},
     {icon: 'eye', label: 'すべて表示', key: K('hide.unhide'), run: () => run('hide.unhide')},
     {icon: document.body.classList.contains('no-strip') ? 'blank' : 'check', label: '履歴バー（横）', run: () => run('view.strip')},
     null, {header: 'パネル'},
@@ -1253,7 +1292,7 @@ function create(id, ground) {
       const n = V(f.normal).normalize(), ref = Math.abs(n.z) > 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1);
       const x = Math.abs(n.z) > 0.9 ? ref : new T.Vector3().crossVectors(ref, n).normalize(); // upright text on walls
       Object.assign(params, {origin: f.point.map(c => +c.toFixed(5)), normal: arr(n).map(c => +c.toFixed(6)), xdir: arr(x).map(c => +c.toFixed(6)), on_body: f.body});
-    } else params.origin = ground ? [+ground.x.toFixed(2), +ground.y.toFixed(2), 0] : [0, 0, 0];
+    } else params.origin = ground ? [+ground.x.toFixed(2), +ground.y.toFixed(2), 0] : box.isEmpty() ? [0, 0, 0] : [+(box.max.x + Math.max(2, (box.max.x - box.min.x) * 0.25)).toFixed(2), 0, 0]; // beside the model, not inside it
     const span = f?.normal ? diagOf(f.body) : Math.max(4, boxOf(Object.keys(S.groups)).isEmpty() ? 4 : diagOf(Object.keys(S.doc.bodies).at(-1)));
     const unit = niceNum(span / 16); // shapes sized to the face they go on (or to the model)
     Object.assign(params, {'sketch.text': {size: unit}, 'sketch.slot': {length: niceNum(unit * 4), width: unit}, 'sketch.ngon': {radius: niceNum(unit * 1.5)},
@@ -1295,7 +1334,9 @@ function contextActions() {
   const more = [];
   if (s.faces.length) more.push(['edit.facecolor', 'bucket', '面の色'], ['edit.draft', 'perspective', '抜き勾配']);
   if (s.faces.length === 1 && s.faces[0].normal) more.push(['edit.text', 'text', '文字を置く']);
-  if (s.bodies.length) more.push(['edit.grow', 'scale', '太らせる / 細らせる'], ['edit.section', 'section', '断面を取り出す']);
+  if (s.bodies.length) more.push(['edit.grow', 'scale', '太らせる / 細らせる'], ['edit.section', 'section', '断面を取り出す'], ['edit.deform', 'deform', '変形（ねじる・曲げる・先細り）']);
+  if (s.bodies.length === 1 && S.doc.bodies[s.bodies[0]]?.kind === 'Shell') more.push(['edit.thicken', 'thicken', '厚みを付ける']);
+  if (s.bodies.length === 1 && S.doc.bodies[s.bodies[0]]?.kind === 'Part') more.push(['edit.separate', 'separate', 'ばらばらに分ける']);
   if (selBodies().length) more.push(['edit.material', 'palette', '素材と色']);
   out.more = more;
   return out;
@@ -1378,7 +1419,7 @@ function showMenu(x, y, items) {
   let html = '', run = '';
   const flush = () => { if (run) html += `<div class="mgrid">${run}</div>`; run = ''; };
   items.forEach((it, i) => {
-    if (it?.tile) { run += `<div class="mi tile" data-i="${i}" data-tip="${esc(it.label)}" aria-label="${esc(it.label)}">${icon(it.icon)}</div>`; return; }
+    if (it?.tile) { run += `<div class="mi tile" data-i="${i}" data-tip="${esc(it.label)}" aria-label="${esc(it.label)}">${icon(it.icon)}<span>${esc(it.short || it.label)}</span></div>`; return; }
     flush();
     html += it?.header ? `<div class="mh">${esc(it.header)}</div>` : it ? `<div class="mi ${it.dis ? 'dis' : ''}" data-i="${i}">${icon(it.icon)}<span>${esc(it.label)}</span><span class="k">${esc(it.key || '')}</span></div>` : '<div class="msep"></div>';
   });
@@ -1641,6 +1682,7 @@ function renderInspector() {
   head.innerHTML = `${icon(ic || 'info')}<span>${esc(title || '')}</span><span class="sub">${esc(sub)}</span>`;
   body.innerHTML = h;
   if (S.form) renderForm($('i_form'), S.cmds[S.form], defaultsFromSelection(S.cmds[S.form]), p => commit(S.form, p), '実行', false);
+  else if (f && !S.cmds[f.cmd]) $('i_form').innerHTML = `<div class="err">${icon('warn')} ${esc(`この手順（${f.cmd}）は、この版にないコマンドです。新しい版で保存したファイルかもしれません`)}</div><div class="dfoot"><button class="txt" id="p_del">${icon('trash')} 削除</button></div>`, $('p_del').onclick = () => { S.feature = null; updateFeature(f.id, null, {delete: true}); };
   else if (f) renderForm($('i_form'), S.cmds[f.cmd], f.params, p => updateFeature(f.id, p), '適用', true, f);
   $('i_measure_go')?.addEventListener('click', () => measureInto($('i_measure')));
   $('i_units')?.addEventListener('change', e => setUnits(e.target.value));
@@ -1659,6 +1701,7 @@ function defaultsFromSelection(cmd) {
     return {group: 'Group' + i, bodies: selBodies()};
   }
   if (cmd.id === 'asm.move') return {group: Object.keys(S.doc.groups || {}).at(-1) || selBodies()[0] || '', translate: [0, 0, 0], rotate: [0, 0, 0], pivot: selBodies().length ? arr(pivotOf(selBodies())) : [0, 0, 0]};
+  if (cmd.id === 'body.thicken') { const n = selBodies()[0] || ''; return {body: n, thickness: niceNum(diagOf(n) / 50), both: false}; }
   if (cmd.id === 'face.hole') { // a hole sized to the body (a 40 mm plate: a 1 mm radius), placed where the face was clicked
     const f = S.sel.faces.at(-1), r = niceNum(diagOf(f?.body) / 40);
     return {body: f?.body || '', at: f?.point || null, radius: r, depth: 0, kind: 'simple', head_radius: niceNum(r * 1.8), head_depth: r, angle: 90};
@@ -1773,7 +1816,7 @@ function bindVarsPanel() {
   $('i_var_add')?.addEventListener('click', () => run('var.add'));
   document.querySelectorAll('#i_vars [data-var]').forEach(row => {
     const n = row.dataset.var, inp = row.querySelector('input'), f = varStep(n);
-    inp?.addEventListener('keydown', e => { if (e.key === 'Enter') inp.blur(); });
+    inp?.addEventListener('keydown', e => { if (e.key === 'Enter' && !composing(e)) inp.blur(); });
     inp?.addEventListener('change', () => { if (f) updateFeature(f.id, {value: numOf(inp.value)}); });
   });
   document.querySelectorAll('#i_vars [data-vdel]').forEach(b => b.onclick = () => updateFeature(+b.dataset.vdel, null, {delete: true}));
@@ -1811,12 +1854,16 @@ document.addEventListener('input', e => { // a number field that holds an expres
   try { el.dataset.tip = '= ' + fmtN(evalExpr(el.value, S.doc.variables || {})); el.classList.remove('bad'); }
   catch (err) { el.dataset.tip = err.message; el.classList.add('bad'); }
 });
-const numOf = t => isExpr(t) ? t.trim() : +t;
+// A typed number: full-width digits and signs (typed with a Japanese keyboard left in kana mode) count as their plain forms;
+// an empty box is not zero.
+const numOf = t => { if (isExpr(t)) return t.trim(); const x = String(t ?? '').normalize('NFKC').replace(/[−ー―]/g, '-').replace(/\s/g, ''); return x === '' ? NaN : +x; };
+// Enter that only confirms a Japanese (IME) conversion is not a command
+const composing = e => e.isComposing || e.keyCode === 229;
 function numInput(id, v, step, title) {
   const shown = typeof v === 'number' ? +v.toFixed(6) : v;
   return `<input id="${id}" class="num ${isExpr(v) ? 'expr' : ''}" type="text" inputmode="decimal" data-step="${step}" value="${esc(String(shown ?? ''))}" ${title ? `title="${title}"` : ''} spellcheck="false">`;
 }
-const SHOW_IF = {'face.hole': {head_radius: v => v.kind !== 'simple', head_depth: v => v.kind === 'counterbore', angle: v => v.kind === 'countersink'}};
+const SHOW_IF = {'body.deform': {angle: v => v.kind !== 'taper', scale: v => v.kind === 'taper', radius: v => v.kind === 'bend'}, 'face.hole': {head_radius: v => v.kind !== 'simple', head_depth: v => v.kind === 'counterbore', angle: v => v.kind === 'countersink'}};
 // a round number near x (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8 times a power of ten): a starting size that reads well
 const niceNum = x => { if (!(x > 0)) return 1; const e = 10 ** Math.floor(Math.log10(x)), m = x / e; return +([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(k => k >= m * 0.999) * e).toPrecision(3); };
 function renderForm(el, cmd, values, onSubmit, label, live, feature) {
@@ -1876,10 +1923,11 @@ function renderForm(el, cmd, values, onSubmit, label, live, feature) {
     for (const q of cmd.params) {
       const id = 'p_' + q.name;
       if (!$(id) && !$(id + '_0')) { out[q.name] = values[q.name] ?? q.default; continue; }
-      if (q.type === 'float' || q.type === 'int') out[q.name] = numOf($(id).value);
+      const need = (v, lab) => { if (typeof v === 'number' && !Number.isFinite(v)) throw new Error(`「${lab}」に数値を入力してください`); return v; };
+      if (q.type === 'float' || q.type === 'int') out[q.name] = need(numOf($(id).value), DIM_JA[q.name] || q.name);
       else if (q.type === 'bool') out[q.name] = $(id).checked;
       else if (['enum', 'body', 'str', 'blob'].includes(q.type)) out[q.name] = $(id).value;
-      else if (q.type === 'vec3') out[q.name] = [0, 1, 2].map(k => numOf($(id + '_' + k).value));
+      else if (q.type === 'vec3') out[q.name] = [0, 1, 2].map(k => need(numOf($(id + '_' + k).value), `${DIM_JA[q.name] || q.name} ${'XYZ'[k]}`));
       else out[q.name] = JSON.parse($(id).value);
     }
     return out;
@@ -1893,13 +1941,13 @@ function renderForm(el, cmd, values, onSubmit, label, live, feature) {
   }
   if (live) {
     el.querySelectorAll('input:not([data-cval]),select,textarea').forEach(i => i.addEventListener('change', go)); // parametric: rebuild on edit
-    el.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') i.blur(); }));
+    el.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter' && !composing(e)) i.blur(); }));
     $('p_sup').onclick = () => updateFeature(feature.id, null, {suppressed: !feature.suppressed});
     $('p_del').onclick = () => { S.feature = null; updateFeature(feature.id, null, {delete: true}); };
   } else {
     $('p_go').onclick = go;
     $('p_cancel').onclick = () => { S.form = null; renderPanels(); };
-    el.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') go(); }));
+    el.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter' && !composing(e)) go(); }));
   }
 }
 
@@ -1959,7 +2007,7 @@ function openPalette() {
   q.onkeydown = e => {
     if (e.key === 'ArrowDown') { hl++; draw(); e.preventDefault(); }
     else if (e.key === 'ArrowUp') { hl--; draw(); e.preventDefault(); }
-    else if (e.key === 'Enter') choose(items[hl]);
+    else if (e.key === 'Enter' && !composing(e)) choose(items[hl]);
     else if (e.key === 'Escape') close();
     e.stopPropagation();
   };
@@ -2995,7 +3043,7 @@ if (innerWidth < 900) document.body.classList.add('no-rcol'); // a narrow window
 rapply();
 
 // ------------------------------------------------------------------ tooltips (data-tip, data-key, data-sub)
-const TOOL_JA = {'face.hole': '穴', 'sketch.slot': '長穴', 'sketch.ngon': '正多角形', 'sketch.ellipse': '楕円', 'sketch.text': '文字', 'asm.group': 'グループ', 'asm.move': 'グループを移動', 'asm.mate': '位置合わせ', 'var.set': '変数', 'body.box': '直方体', 'body.cylinder': '円柱', 'body.sphere': '球', 'body.cone': '円錐', 'body.torus': 'トーラス',
+const TOOL_JA = {'body.deform': '変形', 'body.thicken': '厚みを付ける', 'body.separate': 'ばらばらに分ける', 'face.hole': '穴', 'sketch.slot': '長穴', 'sketch.ngon': '正多角形', 'sketch.ellipse': '楕円', 'sketch.text': '文字', 'asm.group': 'グループ', 'asm.move': 'グループを移動', 'asm.mate': '位置合わせ', 'var.set': '変数', 'body.box': '直方体', 'body.cylinder': '円柱', 'body.sphere': '球', 'body.cone': '円錐', 'body.torus': 'トーラス',
   'sketch.extrude': '多角形を押し出し', 'nurbs.surface': 'NURBS 曲面', 'nurbs.loft': 'ロフト', 'nurbs.revolve': '回転体', 'nurbs.sweep': 'スイープ',
   'body.mirror': 'ミラー', 'hole.fill': '穴をふさぐ', 'body.pattern': '繰り返し複製', 'body.split': '平面で分割', 'body.offset': '太らせる / 細らせる', 'face.draft': '抜き勾配', 'body.section': '断面を取り出す',
   'sketch.offset': 'オフセット', 'sketch.line': 'ライン', 'sketch.path': 'ライン', 'sketch.polygon': '多角形', 'sketch.rect': '長方形', 'sketch.circle': '円', 'region.extrude': '押し出し', 'face.extrude': 'プッシュ/プル',
@@ -3080,6 +3128,9 @@ A('edit.hole', '穴をあける', '編集', () => {
   openForm('face.hole');
 });
 A('edit.text', '文字を置く', '作成', () => create('sketch.text', null));
+A('edit.deform', '変形（ねじる・曲げる・先細り）', '編集', () => selBodies().length ? openForm('body.deform') : toast('ボディを選択してください'));
+A('edit.thicken', '厚みを付ける', '編集', () => { const n = selBodies()[0]; if (S.doc.bodies[n]?.kind !== 'Shell') return toast('面だけのボディ（サーフェス）を選択してください'); openForm('body.thicken'); });
+A('edit.separate', 'ばらばらに分ける', '編集', () => { const n = selBodies()[0]; if (!n) return toast('ボディを選択してください'); commit('body.separate', {body: n}); });
 A('edit.mate', '位置合わせ（面と面）', '編集', () => {
   const f = S.sel.faces;
   if (f.length !== 2 || f[0].body === f[1].body) return toast('異なるボディの面を 2 つ選択してください（動かす面 → 固定する面の順）');
@@ -3182,7 +3233,7 @@ A('plane.clear', '作業平面を地面に戻す', 'スケッチ', () => { S.wor
 
 // labels for parameters in the inspector
 // enum choices as the form shows them (the value sent stays the kernel's word)
-const OPT_JA = {simple: '普通の穴', counterbore: '座ぐり', countersink: '皿もみ', left: '左', center: '中央', right: '右', flush: '密着', align: '揃える',
+const OPT_JA = {twist: 'ねじる', taper: '先細り', bend: '曲げる', simple: '普通の穴', counterbore: '座ぐり', countersink: '皿もみ', left: '左', center: '中央', right: '右', flush: '密着', align: '揃える',
   concentric: '同軸', union: '足す', cut: '切り抜く', intersect: '重なりを残す', new: '新しいボディ', round: '丸', sharp: '角', chamfer: '面取り',
   above: '上側', below: '下側', both: '両方', linear: '直線', circular: '円形', X: 'X', Y: 'Y', Z: 'Z', aligned: '2 点間', radius: '半径', diameter: '直径',
   plastic: 'プラスチック', metal: '金属', glass: 'ガラス', clay: 'クレイ', rubber: 'ゴム', auto: '自動', asis: 'そのまま', ground: '地面に置く', origin: '原点',
@@ -3191,6 +3242,7 @@ const DIM_JA = {at: '位置', pivot: '中心', origin: '原点', normal: '向き
   keep_face: '面を残す', by: '動かす量', surface: '面の形', a: '始点', b: '終点', axis: '軸の向き', ruled: '直線でつなぐ', top_radius: '上の半径', bottom_radius: '下の半径', keep_tools: '使ったボディを残す', blob: 'データ', thickness: '厚み', amount: '距離', distance: '距離', length: '長さ', angle: '角度', size: 'サイズ', scale: '倍率', fillet: '角の丸み', taper: '勾配', count: '個数', twist: 'ねじり', x: 'X', y: 'Y', z: 'Z',
   sides: '辺の数', across_flats: '対辺で測る', x_radius: 'X 半径', y_radius: 'Y 半径', text: '文字', align: '揃え', spacing: '字間',
   head_radius: '頭の半径', head_depth: '座ぐりの深さ'};
+DIM_JA.both = '両側に'; // thicken: half to each side
 
 // ------------------------------------------------------------------ document name and autosave
 function setDocName(n) { S.docName = (n || '').replace(/[^\p{L}\p{N}_\- ]/gu, '').trim().slice(0, 60) || 'nerikone'; document.title = S.docName === 'nerikone' ? 'Nerikone' : `${S.docName} · Nerikone`;  renderTop(); }
@@ -3237,7 +3289,9 @@ function placeCtx() {
   const vr = view.getBoundingClientRect(), sp = pts.map(screenOf);
   const x0 = Math.min(...sp.map(p => p.x)), x1 = Math.max(...sp.map(p => p.x)), y0 = Math.min(...sp.map(p => p.y)), y1 = Math.max(...sp.map(p => p.y));
   const w = bar.offsetWidth, h = bar.offsetHeight, gap = 16, margin = 12;
-  const tb = $('tools').offsetParent ? $('tools').getBoundingClientRect().right : vr.left, rc = $('rcol').offsetParent ? $('rcol').getBoundingClientRect().left : vr.right;
+  // the side panels are position: fixed, so offsetParent says nothing about whether they show: ask their size instead
+  const shown = el => { const r = el?.getBoundingClientRect(); return r && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' ? r : null; };
+  const tb = shown($('tools'))?.right ?? vr.left, rc = Math.min(vr.right, shown($('rcol'))?.left ?? vr.right);
   const left = Math.max(tb + margin + w / 2, Math.min(rc - margin - w / 2, (x0 + x1) / 2));
   let top = y1 + gap; if (top + h > vr.bottom - margin) top = y0 - gap - h; if (top < vr.top + 56) top = vr.bottom - margin - h;
   bar.classList.add('near'); bar.style.left = (left - vr.left) + 'px'; bar.style.top = (top - vr.top) + 'px'; bar.style.bottom = 'auto';

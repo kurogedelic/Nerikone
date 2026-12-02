@@ -45,6 +45,9 @@ nothing selected: walls, openings and roof follow).
 - Select a flat face for **Drill a hole** (plain, counterbore or countersink; through or to a depth) and, under More, **Place text**
   (Lato; the server also uses the system's Japanese font): push/pull the letters to raise or engrave them. The Add menu also has
   slots, regular polygons and ellipses as sketches.
+- Under More for a selected body: **Deform** (twist, bend or taper along X / Y / Z), **Thicken** a surface into a solid, and
+  **Separate** a body into its pieces. `Shift+H` hides everything but the selection (again: back); `Alt+Z` shows zebra
+  stripes, to see where faces do not meet smoothly.
 - Click a History item (or select a body) to change its dimensions in the inspector; the model rebuilds.
 - The right column stacks three panels: Items (the bodies, `Shift+N`), Info (the inspector, `N`: parameters, size, material and
   measurements of the selection, or the document when nothing is selected) and History (the timeline). Click a title to fold a
