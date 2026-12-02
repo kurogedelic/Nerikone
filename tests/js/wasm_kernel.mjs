@@ -62,6 +62,15 @@ assert abs(d.bodies['T'].volume-16*40*1.75/3)<1e-3
 d.execute('nurbs.surface',{'name':'S','thickness':0}); d.execute('body.thicken',{'body':'S','thickness':0.1}); assert 1.0<d.bodies['S'].volume<1.3
 d.execute('body.box',{'name':'P','at':[60,0,0]}); d.execute('body.box',{'name':'Q','at':[65,0,0]}); d.execute('body.boolean',{'kind':'union','target':'P','tools':['Q']})
 d.execute('body.separate',{'body':'P'}); assert 'P_2' in d.bodies`,
+  snapshot_restore: `import api, json
+api.handle('POST','/api/exec',{},b'{"cmd":"body.box","params":{"name":"A"}}')
+api.handle('POST','/api/exec',{},b'{"cmd":"body.sphere","params":{"name":"B","at":[5,0,0]}}')
+text, blobs = api.snapshot()
+api.doc.load_json({'features': []})
+api.restore(text, blobs, 'timeout: x')
+st = json.loads(api.handle('GET','/api/state',{'scene':'0'})[2])
+assert st['notice'] == 'timeout: x' and sorted(st['doc']['bodies']) == ['A','B'] and st['doc']['can_undo'], st
+api.handle('POST','/api/undo',{},b'{}'); assert sorted(api.doc.bodies) == ['A']`,
   scad_import: `source=b'difference(){cube([4,4,4],center=true); sphere(r=1);}'
 d=K.Document(); d.execute('file.import',{'blob':K.add_blob(source),'format':'scad','name':'S'})
 assert len(d.bodies)==1 and abs(next(iter(d.bodies.values())).volume-(64-4*math.pi/3))<1e-4

@@ -491,3 +491,10 @@ def test_audit_refusals():
         d.execute("sketch.ellipse", {"x_radius": 1e6, "y_radius": 1e-6})
     with pytest.raises(K.BadParams, match="text:"):
         d.execute("sketch.text", {"text": "Ab", "size": 1e-6})
+
+
+def test_bend_too_tight_says_why():
+    d = build(("body.cylinder", {"radius": 3, "height": 20, "name": "B"}))
+    with pytest.raises(K.BadParams, match="bend radius .* smaller than half the body's thickness"):
+        d.execute("body.deform", {"body": "B", "kind": "bend", "angle": 60, "axis": "X"})
+    d.execute("body.deform", {"body": "B", "kind": "bend", "angle": 60, "axis": "Z"})  # along its length it bends

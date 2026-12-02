@@ -23,7 +23,7 @@ def test_js_parses(path):
 
 @needs_node
 def test_every_japanese_phrase_is_translated():
-    r = subprocess.run([NODE, "--no-warnings", str(ROOT / "tests" / "js" / "i18n_coverage.mjs"), *map(str, sorted(WEB.glob("*.js")))],
+    r = subprocess.run([NODE, "--no-warnings", str(ROOT / "tests" / "js" / "i18n_coverage.mjs"), *map(str, sorted(f for f in WEB.glob("*.js") if f.name != "kernel_ja.js"))],
                        capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "", "add these to EN in nerikone/web/i18n.js:\n" + r.stdout
@@ -72,3 +72,28 @@ def test_index_references_exist():
         if ref.startswith(("http", "//", "data")):
             continue
         assert (WEB / ref).exists(), ref
+
+
+def test_every_kernel_message_has_japanese():
+    """Each error the kernel can raise reads in Japanese on a Japanese page (nerikone/web/kernel_ja.js)."""
+    import ast, re as _re
+    msgs = []
+    for f in ("kernel.py", "scad.py", "expr.py", "constraints.py", "api.py"):
+        for node in ast.walk(ast.parse((ROOT / "nerikone" / f).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) in ("BadParams", "ScadError", "ConstraintError", "ExprError") and node.args:
+                def flat(a):
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                        return a.value
+                    if isinstance(a, ast.JoinedStr):
+                        return "".join(v.value if isinstance(v, ast.Constant) else "12" for v in a.values)
+                    if isinstance(a, ast.BinOp):
+                        return flat(a.left) + flat(a.right)
+                    return "12"
+                t = flat(node.args[0])
+                if len(_re.sub("12", "", t).strip()) > 6:
+                    msgs.append(t)
+    script = ("import('./nerikone/web/kernel_ja.js').then(m => { const miss = JSON.parse(process.argv[1]).filter(t => !m.KERNEL_JA.some(([re]) => re.test(t))); "
+              "console.log(miss.join('\\n')); })")
+    r = subprocess.run([NODE, "--no-warnings", "--input-type=module", "-e", script, json.dumps(msgs)], capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "", "add Japanese for these to nerikone/web/kernel_ja.js:\n" + r.stdout

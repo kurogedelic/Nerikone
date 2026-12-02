@@ -118,13 +118,13 @@ def persist(s):
         return
     try:
         doc = s.doc.to_json(with_blobs=False)
-        used = sorted({f["params"].get("blob") for f in doc["features"] if f["cmd"] == "file.import"} - {None})
+        used = s.doc.blobs_in_history()
         for h in used:
             f = d / "blobs" / str(h)
             if SID_OK.match(str(h)) and not f.exists() and h in K.BLOBS:
                 f.write_bytes(K.BLOBS[h])
         tmp = d / "sessions" / (s.sid + ".tmp")
-        tmp.write_text(json.dumps({"version": s.version, "doc": doc, "blobs": used}), encoding="utf-8")
+        tmp.write_text(json.dumps({"version": s.version, "doc": doc, "blobs": used, "history": s.doc.history()}), encoding="utf-8")
         os.replace(tmp, d / "sessions" / (s.sid + ".json"))
     except Exception as e:  # saving a copy must never fail the request it follows
         print(f"guard: could not save {s.sid}: {e}", flush=True)
@@ -143,7 +143,7 @@ def revive(s):
             if SID_OK.match(str(h)) and h not in K.BLOBS and b.exists():
                 K.BLOBS[h] = b.read_bytes()
         s.doc.load_json(saved["doc"])
-        s.doc.undo_stack.clear()
+        s.doc.set_history(saved.get("history"))  # undo goes on working as if nothing happened
         s.version = int(saved.get("version", 0)) + 1  # viewers see a new version and fetch the model again
         return True
     except Exception as e:

@@ -223,6 +223,9 @@ def test_a_request_over_the_time_limit_is_stopped_and_every_document_survives():
         assert state["notice"] == "timeout: region.extrude"
         assert [f["cmd"] for f in state["doc"]["features"]] == ["body.box", "sketch.text"]
         assert "notice" not in bob.call("/api/state?scene=0")  # told once
+        assert state["doc"]["can_undo"]  # the undo history came back with the document
+        undone = bob.call("/api/undo", {})
+        assert [f["cmd"] for f in undone["doc"]["features"]] == ["body.box"]
         other = ann.call("/api/state?scene=0")
         assert list(other["doc"]["bodies"]) == ["Anns"] and "notice" not in other
         assert "feature" in ann.call("/api/exec", {"cmd": "body.sphere", "params": {}})  # and the server works on

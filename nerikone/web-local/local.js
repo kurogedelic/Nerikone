@@ -1,8 +1,10 @@
 // Browser build: api/... requests go to the kernel running in this page's Web Worker (worker.js) instead of a server.
-const worker = new Worker(new URL('./worker.js?v=__BUILD__', import.meta.url), {type: 'module'});
-const pending = new Map();
-let nextId = 1, ready;
-const readyP = new Promise(r => { ready = r; });
+// One request may take TIME_LIMIT seconds. A kernel call cannot be interrupted, so a worker that runs over (or dies) is
+// replaced: the new one starts from the copy of the document the page keeps after every change (undo history included).
+const TIME_LIMIT = 180;
+const pending = new Map(); // id -> {done, what, timer}
+let nextId = 1, ready, worker, snap = null, blobs = {}, replacing = null;
+let readyP = new Promise(r => { ready = r; });
 
 const box = Object.assign(document.createElement('div'), {id: 'kernelload'});
 box.style.cssText = 'position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center;background:#17181a;color:#e6e8ec;font:12px/1.5 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;transition:opacity .4s';
@@ -14,13 +16,48 @@ let creep = 8; const creeper = setInterval(() => { creep = Math.min(creep + 1.5,
 document.addEventListener('DOMContentLoaded', () => document.body.append(box));
 if (document.body) document.body.append(box);
 
-worker.onmessage = ev => {
+function onMessage(ev) {
   const m = ev.data;
+  if (m.restored !== undefined) return;
+  if (m.progress && replacing) return;
   if (m.progress) { clearInterval(creeper); const e = document.getElementById('kernelmsg'); if (e) e.textContent = m.progress; const b = document.getElementById('kernelbar'); if (b && m.pct) b.style.width = m.pct + '%'; return; }
   if (m.fatal) { const e = document.getElementById('kernelmsg'); if (e) e.textContent = 'カーネルを読み込めませんでした: ' + m.fatal; return; }
   if (m.ready) { clearInterval(creeper); ready(); box.style.opacity = '0'; setTimeout(() => box.remove(), 500); return; }
-  const done = pending.get(m.id); if (done) { pending.delete(m.id); done(m); }
-};
+  if (m.snap) { snap = m.snap.text; Object.assign(blobs, m.snap.blobs); }
+  const p = pending.get(m.id); if (p) { pending.delete(m.id); clearTimeout(p.timer); p.done(m); }
+}
+function startWorker() {
+  worker = new Worker(new URL('./worker.js?v=__BUILD__', import.meta.url), {type: 'module'});
+  worker.onmessage = onMessage;
+  worker.onerror = () => replace('crash', [...pending.values()].at(0)?.what || '');
+}
+startWorker();
+const errorAnswer = msg => ({status: 400, ctype: 'application/json', headers: {}, data: new TextEncoder().encode(JSON.stringify({error: msg})).buffer});
+// Replace the worker; every request still waiting is answered with an error, and the page loads the state again
+async function replace(kind, what) {
+  if (replacing) return replacing;
+  replacing = (async () => {
+    worker.terminate();
+    const msg = kind === 'timeout' ? `timed out: ${what} ran over ${TIME_LIMIT} s and was stopped; the document is as it was before`
+      : `kernel crashed: during ${what}; it was restarted and the document is as it was before`;
+    for (const [id, p] of pending) { clearTimeout(p.timer); p.done(errorAnswer(msg)); pending.delete(id); }
+    readyP = new Promise(r => { ready = r; });
+    let up; const isUp = new Promise(r => { up = r; });
+    worker = new Worker(new URL('./worker.js?v=__BUILD__', import.meta.url), {type: 'module'});
+    worker.onerror = () => replace('crash', '');
+    worker.onmessage = ev => { if (ev.data.ready) up(); else if (ev.data.restored !== undefined) up(ev.data); else onMessage(ev); };
+    await isUp;
+    if (snap) {
+      let back; const restored = new Promise(r => { back = r; });
+      worker.onmessage = ev => { if (ev.data.restored !== undefined) back(ev.data); else onMessage(ev); };
+      worker.postMessage({restore: snap, blobs, why: null}); // the waiting requests' errors already say what happened
+      await restored;
+    }
+    worker.onmessage = onMessage;
+    ready();
+  })();
+  try { await replacing; } finally { replacing = null; }
+}
 
 // offline cache + installable app (see sw.js); only on https or localhost
 if ('serviceWorker' in navigator && !location.search.includes('nosw') && (location.protocol === 'https:' || location.hostname === 'localhost')) {
@@ -39,6 +76,12 @@ window.fetch = async (url, init = {}) => {
   else if (body && body.buffer) body = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
   const id = nextId++;
   const query = Object.fromEntries(u.searchParams.entries());
-  const m = await new Promise(res => { pending.set(id, res); worker.postMessage({id, method: (init.method || 'GET').toUpperCase(), path: u.pathname.slice(i), query, body}, body ? [body] : []); });
+  const method = (init.method || 'GET').toUpperCase(), path = u.pathname.slice(i);
+  let what = path.replace('/api/', '');
+  if (method === 'POST' && path === '/api/exec' && typeof init.body === 'string') { try { what = JSON.parse(init.body).cmd || what; } catch { /* keep the path */ } }
+  const m = await new Promise(res => {
+    pending.set(id, {done: res, what, timer: setTimeout(() => replace('timeout', what), TIME_LIMIT * 1000)});
+    worker.postMessage({id, method, path, query, body}, body ? [body] : []);
+  });
   return new Response(m.data, {status: m.status, headers: {'Content-Type': m.ctype, ...(m.headers || {})}});
 };

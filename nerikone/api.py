@@ -15,7 +15,10 @@ errors: collections.deque = collections.deque(maxlen=200)
 
 
 def _state(with_scene=True):
+    global notice
     d = {"version": version, "doc": doc.summary(), "public": False, "desktop": False}
+    if notice:
+        d["notice"], notice = notice, None
     if with_scene:
         d["scene"] = K.scene(doc.bodies)
     return d
@@ -107,3 +110,30 @@ def handle(method, path, query=None, body=b""):
         errors.append({"time": time.strftime("%H:%M:%S"), "path": path, "cmd": (b or {}).get("cmd") if isinstance(b, dict) else None,
                        "preview": bool(isinstance(b, dict) and b.get("preview")), "error": msg})
         return _json({"error": msg}, 400)
+
+
+# ---- the time limit in the browser: the page keeps a copy of the document after every change, and when the kernel's
+# worker has to be replaced (a step ran too long, or WebAssembly failed) the new worker starts from that copy.
+_sent_blobs: set = set()
+notice = None
+
+
+def snapshot():
+    """(json text of the document and its undo history, {hash: bytes} of imported files not handed over before)."""
+    used = doc.blobs_in_history()
+    new = {h: K.BLOBS[h] for h in used if h in K.BLOBS and h not in _sent_blobs}
+    _sent_blobs.update(new)
+    return json.dumps({"version": version, "doc": doc.to_json(with_blobs=False), "history": doc.history()}), new
+
+
+def restore(text, blobs, why=None):
+    """Start from a snapshot() (in a fresh worker); `why` is told to the page once, with the next state."""
+    global version, notice
+    for h, b in (blobs or {}).items():
+        K.BLOBS[str(h)] = bytes(b)
+        _sent_blobs.add(str(h))
+    saved = json.loads(text)
+    doc.load_json(saved["doc"])
+    doc.set_history(saved.get("history"))
+    version = int(saved.get("version", 0)) + 1
+    notice = why

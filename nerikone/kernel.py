@@ -1346,6 +1346,13 @@ def _deform(B, p):
     except BadParams:
         raise
     except (sm.ModelingError, ValueError) as e:
+        if p["kind"] == "bend":
+            r = p["radius"] or (end - start) / math.radians(abs(a))  # the bend radius the length gives
+            up_i = 2 if p["axis"] != "Z" else 0
+            thick = hi[up_i] - lo[up_i]
+            if thick / 2 >= r * 0.999:
+                raise BadParams(f"bend: the bend radius ({r:.4g}) is smaller than half the body's thickness across the bend "
+                                f"({thick / 2:.4g}): give a larger radius, a smaller angle, or bend along a longer axis") from None
         raise BadParams(f"{p['kind']}: the kernel could not deform this body ({e}); try a smaller amount") from None
     B[p["body"]] = out
 
@@ -1641,6 +1648,31 @@ class Document:
         self.undo_stack.append(json.dumps(self.features))
         del self.undo_stack[:-100]
         self.redo_stack.clear()
+
+    def history(self):
+        """The undo and redo steps (JSON of whole timelines), to keep across a restart of the process."""
+        return {"undo": list(self.undo_stack), "redo": list(self.redo_stack)}
+
+    def set_history(self, h):
+        """Put back what history() gave; anything malformed is dropped rather than trusted."""
+        def ok(x):
+            if not isinstance(x, str) or len(x) > 20_000_000:
+                return False
+            try:
+                v = json.loads(x)
+            except ValueError:
+                return False
+            return isinstance(v, list) and all(isinstance(f, dict) and isinstance(f.get("cmd"), str) and isinstance(f.get("params"), dict) for f in v)
+        h = h if isinstance(h, dict) else {}
+        self.undo_stack = [x for x in (h.get("undo") or [])[-100:] if ok(x)]
+        self.redo_stack = [x for x in (h.get("redo") or [])[-100:] if ok(x)]
+
+    def blobs_in_history(self):
+        """Imported files the timeline or its undo / redo steps use (so a saved copy can bring them back)."""
+        out = set()
+        for feats in [self.features] + [json.loads(x) for x in self.undo_stack + self.redo_stack]:
+            out |= {f["params"].get("blob") for f in feats if f.get("cmd") == "file.import" and isinstance(f.get("params"), dict)}
+        return sorted(h for h in out if isinstance(h, str))
 
     def undo(self):
         if self.undo_stack:

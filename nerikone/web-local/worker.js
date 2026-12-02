@@ -20,6 +20,14 @@ const ready = (async () => {
 })().catch(e => postMessage({fatal: String(e && e.message || e)}));
 
 onmessage = async ev => {
+  if (ev.data.restore) { // a replacement worker: start from the page's copy of the document
+    await ready;
+    py.globals.set('_snap', ev.data.restore); py.globals.set('_why', ev.data.why || null);
+    py.globals.set('_blobs', py.toPy(Object.fromEntries(Object.entries(ev.data.blobs || {}).map(([h, b]) => [h, new Uint8Array(b)]))));
+    try { py.runPython('api.restore(_snap, {h: bytes(b) for h, b in _blobs.items()}, _why)'); postMessage({restored: true}); }
+    catch (e) { postMessage({restored: false, error: String(e && e.message || e).slice(0, 300)}); }
+    return;
+  }
   const {id, method, path, query, body} = ev.data;
   try {
     await ready;
@@ -30,7 +38,14 @@ _s, _t, _d, _h = api.handle(_r['method'], _r['path'], _r['query'], bytes(_r['bod
 (_s, _t, bytes(_d), _h)`).toJs({dict_converter: Object.fromEntries});
     const [status, ctype, data, headers] = out;
     const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-    postMessage({id, status, ctype, headers, data: buf}, [buf]);
+    // after a change, a copy of the document goes to the page with the answer (it outlives this worker)
+    let snap = null;
+    if (method === 'POST' && status === 200) {
+      const r = py.runPython('_sv = api.snapshot()\n(_sv[0], {h: memoryview(b) for h, b in _sv[1].items()})').toJs({dict_converter: Object.fromEntries});
+      const blobs = Object.fromEntries(Object.entries(r[1]).map(([h, b]) => [h, b.slice().buffer]));
+      snap = {text: r[0], blobs};
+    }
+    postMessage({id, status, ctype, headers, data: buf, snap}, [buf, ...(snap ? Object.values(snap.blobs) : [])]);
   } catch (e) {
     postMessage({id, status: 500, ctype: 'application/json', headers: {}, data: new TextEncoder().encode(JSON.stringify({error: String(e && e.message || e).slice(0, 600)})).buffer});
   }

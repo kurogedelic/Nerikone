@@ -19,7 +19,7 @@ export const DEFAULT_KEYMAP = {
   'hide.selected': ['H'], 'hide.unhide': ['Alt+H'], 'hide.others': ['Shift+H'], 'view.zebra': ['Alt+Z'],
   'panel.toolbar': ['T'], 'panel.side': ['Shift+N'], 'panel.inspector': ['N', 'F9'], 'panel.console': ['Backquote'],
   'history.undo': ['Mod+Z'], 'history.redo': ['Shift+Mod+Z', 'Mod+Y'], 'command.repeat': ['Shift+R'],
-  'command.palette': ['F3', 'Space', 'Slash'],
+  'command.palette': ['F3', 'Space', 'Slash', 'Mod+K'],
   'file.new': ['Mod+N'], 'file.open': ['Mod+O'], 'file.save': ['Mod+S'], 'file.import': ['Mod+I'], 'file.export': ['Shift+Mod+E'],
   'help.keymap': ['F1', 'Shift+Slash'],
   'view.section': ['Alt+X'], 'snap.toggle': ['Shift+Tab'], 'measure.info': ['I'], 'sketch.offset': ['Alt+O'], 'edit.mirror': ['Alt+M'], 'file.saveas': ['Shift+Mod+S'],

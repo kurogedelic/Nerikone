@@ -10,11 +10,14 @@ import {LineGeometry} from 'three/addons/lines/LineGeometry.js';
 import {icon, cmdIcon, ICONS, glyphFor} from './icons.js';
 import * as KM from './keymap.js';
 import {LANG, setLang, startTranslating} from './i18n.js';
+import {KERNEL_JA} from './kernel_ja.js';
 import {sfx, soundOn, setSound, soundVolume, setVolume, nextVolume, volumeLabel, dragStart, dragValue, dragStop} from './sound.js';
 
 const $ = id => document.getElementById(id);
 const V = a => new T.Vector3(a[0], a[1], a[2]);
 const arr = v => [+v.x.toFixed(5), +v.y.toFixed(5), +v.z.toFixed(5)];
+// a picked face always has a normal (a curved one: the facet's under the pointer); flat means the face itself is a plane
+const flatFace = f => !!f?.normal && f.planar !== false;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 const AX = {X: new T.Vector3(1, 0, 0), Y: new T.Vector3(0, 1, 0), Z: new T.Vector3(0, 0, 1)};
 const AXCOL = {X: 'var(--x)', Y: 'var(--y)', Z: 'var(--z)'};
@@ -97,30 +100,44 @@ try { Object.assign(snapCfg, JSON.parse(localStorage.getItem(SNAP_KEY) || '{}'))
 const saveSnap = () => { try { localStorage.setItem(SNAP_KEY, JSON.stringify(snapCfg)); } catch { /* session only */ } };
 const snapOn = k => (S.snap.on && S.snap[k]) !== !!S.ctrlKey;
 const roundTo = (v, st) => st > 0 ? Math.round(v / st) * st : v;
-// the grid: fine lines every snap step, strong lines every 10 steps
+// The ground grid, like a map: fine lines every snap step and strong lines every 10, while that reads on screen. Zoomed out
+// it steps up by tens (0.5 -> 5 -> 50 mm ...), and the fine lines fade out before they get too close to tell apart. It reaches
+// under the whole model and past what the view shows.
 const grid = new T.Group(); grid.rotation.x = Math.PI / 2; scene.add(grid);
-let gridReach = 0, gridMajors = 10; // how far the model reaches from the origin (set by fitGrid), and the strong squares across the grid
-function buildGrid() {
+let gridReach = 0, gridKey = '', gridFine = null, gridInfo = {cell: 0.5, level: 0};
+function buildGrid(level = gridInfo.level, span = 0) {
   grid.clear();
-  // strong lines every 10 snap steps; the grid is 10 of those squares across, or as many as it takes to lie under the whole model
-  const st = snapCfg.step, cell = st * 10;
-  gridMajors = Math.min(400, Math.max(10, 2 * Math.ceil(gridReach * 1.25 / cell)));
-  const size = cell * gridMajors, fineN = gridMajors * 10 <= 600 ? gridMajors * 10 : gridMajors; // very many fine lines: only the strong ones
+  const cell = snapCfg.step * 10 ** level, major = cell * 10;
+  const half = Math.max(gridReach * 1.25, span, major * 5);
+  const majors = Math.min(60, 2 * Math.ceil(half / major)), size = major * majors; // at most 600 fine lines
   const light = document.documentElement.dataset.theme === 'light';
-  const fine = new T.GridHelper(size, fineN, light ? 0xd5d8de : 0x2c2e33, light ? 0xd5d8de : 0x2c2e33), major = new T.GridHelper(size, gridMajors, light ? 0xb4b9c2 : 0x55585f, light ? 0xc3c7cf : 0x45484e);
+  const fine = new T.GridHelper(size, majors * 10, light ? 0xd5d8de : 0x2c2e33, light ? 0xd5d8de : 0x2c2e33), strong = new T.GridHelper(size, majors, light ? 0xb4b9c2 : 0x55585f, light ? 0xc3c7cf : 0x45484e);
   fine.material.transparent = true; fine.material.opacity = 0.7; fine.position.y = -1e-4;
+  strong.material.transparent = true;
   // the grid writes no depth, so the axis lines lying in the same plane draw over it instead of flickering with it
-  for (const g of [fine, major]) { g.material.depthWrite = false; g.renderOrder = -2; }
-  grid.add(fine, major);
+  for (const g of [fine, strong]) { g.material.depthWrite = false; g.renderOrder = -2; }
+  grid.add(fine, strong);
+  gridFine = fine; gridInfo = {cell, level, size};
+  const gs = document.getElementById('gridscale'); if (gs) gs.textContent = gridLabel();
   buildAxes(size / 2);
 }
-// The grid follows the model: rebuilt when the model outgrows it (or shrinks well inside it)
+const gridLabel = () => `▦ ${+gridInfo.cell.toPrecision(3)} ${S.doc?.units || 'mm'}`;
+// Every frame: which step reads at this zoom, and how far the grid has to reach (rebuilt only when that changes)
+function fitGridToView() {
+  const h = view.clientHeight || 1, d = cam === ortho ? (ortho.userData.dist ?? 10) / (ortho.zoom || 1) : cam.position.distanceTo(orbit.target);
+  const unitPx = h / (2 * d * Math.tan(T.MathUtils.degToRad(persp.fov / 2))); // screen pixels per model unit at the pivot
+  const st = snapCfg.step, level = Math.max(0, Math.ceil(Math.log10(8 / (st * unitPx)))); // fine lines at least 8 px apart
+  const cellPx = st * 10 ** level * unitPx;
+  const t = orbit.target, span = (Math.hypot(t.x, t.y) + d * 3) ;
+  const key = `${level}|${Math.ceil(Math.log2(Math.max(span, 1e-6)))}|${Math.ceil(Math.log2(Math.max(gridReach, 1e-6)))}|${st}`;
+  if (key !== gridKey) { gridKey = key; buildGrid(level, 2 ** Math.ceil(Math.log2(Math.max(span, 1e-6)))); }
+  if (gridFine) gridFine.material.opacity = 0.7 * Math.min(1, Math.max(0, (cellPx - 8) / 24)); // fade in as the next step comes
+}
+// The model's reach from the origin (the grid lies under all of it)
 function fitGrid() {
   const b = S.doc?.bodies || {}; let reach = 0;
   for (const x of Object.values(b)) if (x.bbox) for (const c of x.bbox) reach = Math.max(reach, Math.abs(c[0]), Math.abs(c[1]));
   gridReach = reach;
-  const want = Math.min(400, Math.max(10, 2 * Math.ceil(reach * 1.25 / (snapCfg.step * 10))));
-  if (want !== gridMajors) buildGrid();
 }
 const axesLines = new T.Group(); scene.add(axesLines);
 function buildAxes(half) { // X and Y run as far as the grid does, 2 px wide and at full strength (fat lines: plain ones are 1 px)
@@ -283,7 +300,7 @@ async function load() { applyState(await get('api/state')); }
 function applyState(d) {
   if (d.notice) { // the server had to stop a request of ours (it ran over the time limit, or the kernel failed): say so
     const [kind, what] = String(d.notice).split(': '), name = TOOL_JA[what] || what || '';
-    const msg = kind === 'timeout' ? `「${name}」は時間がかかりすぎたため中止しました。ドキュメントは直前の状態です（元に戻す履歴は消えました）`
+    const msg = kind === 'timeout' ? `「${name}」は時間がかかりすぎたため中止しました。ドキュメントは直前の状態です`
       : `「${name}」の途中でカーネルが止まったため、サーバーを立ち上げ直しました。ドキュメントは直前の状態です`;
     setTimeout(() => { toast(msg, true); log('err', msg); }, 50);
   }
@@ -428,7 +445,7 @@ function pick() {
   const u = h.object.userData;
   if (!on('face')) return {kind: 'body', body: u.body, point: h.point};
   const n = u.planar && u.normal ? V(u.normal) : h.face.normal.clone();
-  return {kind: 'face', body: u.body, fi: u.fi, point: arr(h.point), normal: arr(n), mesh: u.mesh};
+  return {kind: 'face', body: u.body, fi: u.fi, point: arr(h.point), normal: arr(n), mesh: u.mesh, planar: !!u.planar};
 }
 // nearest face hit; a sketch region lying on a solid's face wins over that face (they are at the same depth)
 function faceHit() {
@@ -470,6 +487,9 @@ function preview(url, body) {
 
 // Kernel messages are precise but long; show a short Japanese hint first (the full text stays in the console).
 const HINTS = [
+  [/bend: the bend radius \(([^)]+)\) is smaller than half the body's thickness across the bend \(([^)]+)\)/, m => `曲げ半径（${m[1]}）がボディの厚みの半分（${m[2]}）より小さいため曲げられません。半径を大きくするか、角度を小さくするか、長い方向の軸で曲げてください`],
+  [/^timed out: (\S+)/, m => `「${TOOL_JA[m[1]] || m[1]}」は時間がかかりすぎたため中止しました。ドキュメントは直前の状態です`],
+  [/^kernel crashed: during (\S*)/, m => `「${TOOL_JA[m[1]] || m[1]}」の途中でカーネルが止まったため、立ち上げ直しました。ドキュメントは直前の状態です`],
   [/Failed to fetch|NetworkError|Load failed/, 'サーバーから応答がありませんでした。もう一度試してください'],
   [/unknown command/, 'この版にないコマンドです（新しい版で保存したファイルかもしれません）'],
   [/nothing would be left/, '穴がボディより大きく、何も残りません。半径を小さくしてください'],
@@ -502,7 +522,11 @@ const HINTS = [
 ];
 function friendly(msg) {
   const h = HINTS.find(([re]) => re.test(msg));
-  if (h) { console.info('[kernel]', msg); return h[1]; }
+  if (h) { console.info('[kernel]', msg); return typeof h[1] === 'function' ? h[1](msg.match(h[0])) : h[1]; }
+  if (LANG === 'ja') { // every other kernel message, in Japanese (an English page keeps the kernel's own words)
+    const k = KERNEL_JA.find(([re]) => re.test(msg));
+    if (k) { console.info('[kernel]', msg); return typeof k[1] === 'function' ? k[1](msg.match(k[0])) : k[1]; }
+  }
   return msg.replace(/^(ModelingError|KernelError|ValueError|BadParams): /, '');
 }
 const idle = async () => { while (busy) await new Promise(r => setTimeout(r, 15)); };
@@ -1087,7 +1111,7 @@ function showTab(t, toggle) { // open the panel (or, from a button, fold it when
 const tabShown = t => !document.body.classList.contains('no-rcol') && !rstate.shut.includes(t);
 const clearColor = () => R.setClearColor(document.documentElement.dataset.theme === 'light' ? 0xe8e9ec : 0x000000);
 A('view.theme', 'テーマ（ダーク / ライト）', '表示', () => { const light = document.documentElement.dataset.theme !== 'light'; document.documentElement.dataset.theme = light ? 'light' : 'dark';
-  try { localStorage.setItem('nerikone.theme', light ? 'light' : 'dark'); } catch { /* session only */ } clearColor(); buildGrid(); renderTop(); refresh(); });
+  try { localStorage.setItem('nerikone.theme', light ? 'light' : 'dark'); } catch { /* session only */ } clearColor(); gridKey = ''; renderTop(); refresh(); });
 try { if (localStorage.getItem('nerikone.theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch { /* default dark */ }
 clearColor();
 A('view.lite', '軽量表示（ぼかしなし）', '表示', () => { document.body.classList.toggle('lite'); try { localStorage.setItem('nerikone.lite', document.body.classList.contains('lite') ? '1' : '0'); } catch { /* session only */ } renderTop(); });
@@ -1164,7 +1188,7 @@ function renderTop() {
 }
 function snapMenu(e) {
   const [x, y] = below(e), sn = S.snap, chk = b => b ? 'check' : 'blank';
-  const set = (k, v) => () => { sn[k] = v; saveSnap(); if (k === 'step') buildGrid(); renderTop(); S.inspKey = null; renderInspector(); };
+  const set = (k, v) => () => { sn[k] = v; saveSnap(); if (k === 'step') gridKey = ''; renderTop(); S.inspKey = null; renderInspector(); };
   showMenu(x, y, [
     {icon: chk(sn.on), label: 'スナップ', key: KM.shortcutOf('snap.toggle'), run: set('on', !sn.on)},
     null, {header: 'グリッド'},
@@ -1256,7 +1280,7 @@ const TOOL_GROUPS = [
     ['tool.zoom', 'zoom', 'ズーム', 'tool', 'zoom'], ['view.iso', 'box', 'アイソメ']],
 ];
 function renderTools() {
-  const s = S.sel, bodies = selBodies().length, f1 = s.faces.length === 1 && (s.faces[0].normal || S.doc.bodies[s.faces[0].body]?.kind === 'Sketch');
+  const s = S.sel, bodies = selBodies().length, f1 = s.faces.length === 1 && (flatFace(s.faces[0]) || S.doc.bodies[s.faces[0].body]?.kind === 'Sketch');
   const ready = {move: bodies > 0 || s.edges.length === 1, body: bodies > 0, two: s.bodies.length >= 2, face: s.faces.length > 0, face1: f1, edge: s.edges.length > 0};
   const html = TOOL_GROUPS.map(g => g.map(([id, ic, label, kind, arg]) => {
     const on = kind === 'tool' ? (S.tool ?? null) === arg : kind === 'toggle' ? !!(arg === 'section' ? S.section : S.workPlane) : false;
@@ -1295,12 +1319,12 @@ function create(id, ground) {
   const box = boxOf(Object.keys(S.groups)), params = {}, z = +restHeight(id).toFixed(4);
   if (S.cmds[id].params.some(p => p.name === 'xdir')) { // a sketch shape: on the selected flat face (to push/pull into it), else on the ground
     const f = S.sel.faces.at(-1);
-    if (f?.normal) {
+    if (flatFace(f)) {
       const n = V(f.normal).normalize(), ref = Math.abs(n.z) > 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1);
       const x = Math.abs(n.z) > 0.9 ? ref : new T.Vector3().crossVectors(ref, n).normalize(); // upright text on walls
       Object.assign(params, {origin: f.point.map(c => +c.toFixed(5)), normal: arr(n).map(c => +c.toFixed(6)), xdir: arr(x).map(c => +c.toFixed(6)), on_body: f.body});
     } else params.origin = ground ? [+ground.x.toFixed(2), +ground.y.toFixed(2), 0] : box.isEmpty() ? [0, 0, 0] : [+(box.max.x + Math.max(2, (box.max.x - box.min.x) * 0.25)).toFixed(2), 0, 0]; // beside the model, not inside it
-    const span = f?.normal ? diagOf(f.body) : Math.max(4, boxOf(Object.keys(S.groups)).isEmpty() ? 4 : diagOf(Object.keys(S.doc.bodies).at(-1)));
+    const span = flatFace(f) ? diagOf(f.body) : Math.max(4, boxOf(Object.keys(S.groups)).isEmpty() ? 4 : diagOf(Object.keys(S.doc.bodies).at(-1)));
     const unit = niceNum(span / 16); // shapes sized to the face they go on (or to the model)
     Object.assign(params, {'sketch.text': {size: unit}, 'sketch.slot': {length: niceNum(unit * 4), width: unit}, 'sketch.ngon': {radius: niceNum(unit * 1.5)},
       'sketch.ellipse': {x_radius: niceNum(unit * 2), y_radius: unit}}[id] || {});
@@ -1330,8 +1354,10 @@ function contextActions() {
   // whole-body moves only for selected bodies: with a face or an edge selected, G moves that face or edge
   if (s.bodies.length) out.push(null, ['transform.grab', 'move', '移動'], ['transform.rotate', 'rotate', '回転'], ['transform.scale', 'scale', '拡大縮小'], ['edit.duplicate', 'duplicate', '複製']);
   if (s.bodies.length >= 2) out.push(null, ['bool.union', 'union', '結合'], ['bool.cut', 'cut', '切り抜き'], ['bool.intersect', 'intersect', '交差'], ['edit.group', 'group', 'グループにする']);
-  if (s.faces.length === 1 && (s.faces[0].normal || S.doc.bodies[s.faces[0].body]?.kind === 'Sketch')) out.push(['sketch.offset', 'offset', 'オフセット']);
-  if (s.faces.length === 1 && s.faces[0].normal && S.doc.bodies[s.faces[0].body]?.kind === 'Part') out.push(['edit.hole', 'hole', '穴をあける']);
+  if (s.faces.length === 1 && (flatFace(s.faces[0]) || S.doc.bodies[s.faces[0].body]?.kind === 'Sketch')) out.push(['sketch.offset', 'offset', 'オフセット']);
+  if (s.faces.length === 1 && flatFace(s.faces[0]) && S.doc.bodies[s.faces[0].body]?.kind === 'Part') out.push(['edit.hole', 'hole', '穴をあける']);
+  // a sketch (lettering above all: its small letters are hard to click one by one) is pushed or engraved as a whole
+  if (s.bodies.length === 1 && S.doc.bodies[s.bodies[0]]?.kind === 'Sketch') out.unshift(['edit.pushsketch', 'push', '押し出す / 彫る'], null);
   if (s.faces.length === 2 && s.faces[0].body !== s.faces[1].body && !s.bodies.length) out.push(null, ['edit.mate', 'mate', '位置合わせ']);
   if (s.bodies.length) out.push(null, ['edit.mirror', 'mirror', 'ミラー'], ['edit.pattern', 'pattern', '繰り返し複製'], ['edit.split', 'split', '平面で分割']);
   if (selBodies().length) out.push(['measure.info', 'measure', '計測']);
@@ -1340,7 +1366,7 @@ function contextActions() {
   // less common: behind the More button of the bar (all of them stay in the right-click menu)
   const more = [];
   if (s.faces.length) more.push(['edit.facecolor', 'bucket', '面の色'], ['edit.draft', 'perspective', '抜き勾配']);
-  if (s.faces.length === 1 && s.faces[0].normal) more.push(['edit.text', 'text', '文字を置く']);
+  if (s.faces.length === 1 && flatFace(s.faces[0])) more.push(['edit.text', 'text', '文字を置く']);
   if (s.bodies.length) more.push(['edit.grow', 'scale', '太らせる / 細らせる'], ['edit.section', 'section', '断面を取り出す'], ['edit.deform', 'deform', '変形（ねじる・曲げる・先細り）']);
   if (s.bodies.length === 1 && S.doc.bodies[s.bodies[0]]?.kind === 'Shell') more.push(['edit.thicken', 'thicken', '厚みを付ける']);
   if (s.bodies.length === 1 && S.doc.bodies[s.bodies[0]]?.kind === 'Part') more.push(['edit.separate', 'separate', 'ばらばらに分ける']);
@@ -1695,7 +1721,7 @@ function renderInspector() {
   $('i_units')?.addEventListener('change', e => setUnits(e.target.value));
   bindVarsPanel();
   for (const [id, k, num] of [['i_snap_on', 'on'], ['i_snap_grid', 'grid'], ['i_snap_inc', 'inc'], ['i_snap_step', 'step', 1], ['i_snap_len', 'len', 1], ['i_snap_angle', 'angle', 1]])
-    $(id)?.addEventListener('change', e => { S.snap[k] = num ? +e.target.value : e.target.checked; saveSnap(); if (k === 'step') buildGrid(); renderTop(); });
+    $(id)?.addEventListener('change', e => { S.snap[k] = num ? +e.target.value : e.target.checked; saveSnap(); if (k === 'step') gridKey = ''; renderTop(); });
   const matApply = async finish => { const color = $('i_color').value; for (const n of bodies) await commit('body.material', {body: n, color, finish: finish || S.doc.bodies[n]?.finish || 'plastic'}, {keepSel: true}); };
   $('i_color')?.addEventListener('change', () => matApply());
   body.querySelectorAll('[data-fin]').forEach(b => b.onclick = () => matApply(b.dataset.fin));
@@ -1708,6 +1734,11 @@ function defaultsFromSelection(cmd) {
     return {group: 'Group' + i, bodies: selBodies()};
   }
   if (cmd.id === 'asm.move') return {group: Object.keys(S.doc.groups || {}).at(-1) || selBodies()[0] || '', translate: [0, 0, 0], rotate: [0, 0, 0], pivot: selBodies().length ? arr(pivotOf(selBodies())) : [0, 0, 0]};
+  if (cmd.id === 'region.extrude' && selBodies().length === 1 && S.doc.bodies[selBodies()[0]]?.kind === 'Sketch') {
+    // the whole sketch at once: raised by default, a minus amount engraves it into the body it was drawn on
+    const n = selBodies()[0], f = S.doc.features.findLast(x => x.params.name === n), on = f?.params.on_body;
+    return {body: n, amount: niceNum((on ? diagOf(on) : diagOf(n)) / 40), mode: 'auto', target: '', keep_face: false};
+  }
   if (cmd.id === 'body.thicken') { const n = selBodies()[0] || ''; return {body: n, thickness: niceNum(diagOf(n) / 50), both: false}; }
   if (cmd.id === 'face.hole') { // a hole sized to the body (a 40 mm plate: a 1 mm radius), placed where the face was clicked
     const f = S.sel.faces.at(-1), r = niceNum(diagOf(f?.body) / 40);
@@ -1729,7 +1760,7 @@ function defaultsFromSelection(cmd) {
   // commands that take a plane (mirror, split, section, draft): the selected flat face, else through the body
   const f = S.sel.faces.at(-1), names = cmd.params.map(q => q.name), body = p.body && S.groups[p.body] ? p.body : null;
   if (names.includes('origin') && names.includes('normal') && !names.includes('xdir')) {
-    if (f?.normal) { p.origin = f.point.map(x => +x.toFixed(5)); p.normal = f.normal.map(x => +x.toFixed(5)); }
+    if (flatFace(f)) { p.origin = f.point.map(x => +x.toFixed(5)); p.normal = f.normal.map(x => +x.toFixed(5)); }
     else if (body) { const bx = boxOf([body]), c = bx.getCenter(new T.Vector3()); p.origin = arr(cmd.id === 'body.mirror' ? new T.Vector3(bx.max.x, c.y, c.z) : c).map(x => +x.toFixed(5)); }
   }
   if (cmd.id === 'face.draft' && S.sel.faces.length) { p.faces = S.sel.faces.map(x => x.point); const bx = body && boxOf([body]); if (bx) { p.origin = [0, 0, +bx.min.z.toFixed(5)]; p.normal = [0, 0, 1]; } }
@@ -1987,7 +2018,7 @@ function renderStatus() { // what tool, what is selected, units; while a drawing
   const info = [toolName ? `<span class="tool">${esc(toolName)}</span>` : '',
     n ? `<span>選択 <b>${n}</b></span>` : '',
     S.section ? '<span class="tool">断面表示</span>' : '', (S.modal ? S.modal.keep || S.modal.copy : S.plus && S.tool === 'pushpull') ? `<span class="tool">+ ${S.modal?.copy || S.tool !== 'pushpull' ? 'コピー' : '面を残す'}</span>` : '', S.workPlane ? '<span class="tool">作業平面</span>' : '',
-    `<span>${esc(S.doc?.units || 'mm')}</span>`].filter(Boolean).join('');
+    `<span id="gridscale" data-tip="グリッドの 1 マス（ズームで切り替わります）">${gridLabel()}</span>`, `<span>${esc(S.doc?.units || 'mm')}</span>`].filter(Boolean).join('');
   updateAxisChips();
   $('status').innerHTML = `<button id="consolebtn" data-act="panel.console" data-tip="コンソール" data-key="${esc(KM.shortcutOf('panel.console'))}">${icon('terminal')}<span class="badge">${S.unseenErr || ''}</span></button><div class="hints">${(sketchHint() || []).map((h, i) => `<span class="${i ? 'kh' : 'step'}">${h}</span>`).join('')}</div><div class="sinfo">${info}</div>`;
   $('consolebtn').classList.toggle('alert', !!S.unseenErr);
@@ -3131,10 +3162,14 @@ for (const [id, label, cmd] of [['edit.mirror', 'ミラー', 'body.mirror'], ['e
 // Mate: select a face on the body that moves, then a face on the body that stays (a round face on each for concentric).
 A('edit.hole', '穴をあける', '編集', () => {
   const f = S.sel.faces.at(-1);
-  if (!f?.normal) return toast('穴をあける平らな面をクリックしてください');
+  if (!flatFace(f)) return toast('穴をあける平らな面をクリックしてください');
   openForm('face.hole');
 });
 A('edit.text', '文字を置く', '作成', () => create('sketch.text', null));
+A('edit.pushsketch', 'スケッチを押し出す / 彫る', '編集', () => {
+  const n = selBodies()[0]; if (S.doc.bodies[n]?.kind !== 'Sketch') return toast('スケッチを選択してください');
+  openForm('region.extrude');
+});
 A('edit.deform', '変形（ねじる・曲げる・先細り）', '編集', () => selBodies().length ? openForm('body.deform') : toast('ボディを選択してください'));
 A('edit.thicken', '厚みを付ける', '編集', () => { const n = selBodies()[0]; if (S.doc.bodies[n]?.kind !== 'Shell') return toast('面だけのボディ（サーフェス）を選択してください'); openForm('body.thicken'); });
 A('edit.separate', 'ばらばらに分ける', '編集', () => { const n = selBodies()[0]; if (!n) return toast('ボディを選択してください'); commit('body.separate', {body: n}); });
@@ -3159,7 +3194,7 @@ A('edit.group', '部品をグループにする', '編集', () => {
 });
 A('sketch.offset', '輪郭をオフセット', 'スケッチ', () => {
   const f = S.sel.faces.at(-1);
-  if (!f || !(f.normal || S.doc.bodies[f.body]?.kind === 'Sketch')) return toast('平らな面かスケッチを 1 つ選択してください');
+  if (!f || !(flatFace(f) || S.doc.bodies[f.body]?.kind === 'Sketch')) return toast('平らな面かスケッチを 1 つ選択してください');
   valueModal('オフセット', v => ['sketch.offset', {body: f.body, at: f.point, distance: +v.toFixed(4)}], {start: -0.05, icon: 'offset', unbuildableText: 'この輪郭はオフセットできません'});
 });
 const fmtN = x => (+x.toFixed(3)).toString();
@@ -3230,10 +3265,10 @@ function applyWorkPlane() {
 }
 A('plane.set', '作業平面を設定', 'スケッチ', () => {
   const f = S.sel.faces.at(-1);
-  const d = parseFloat(prompt(f?.normal ? '選択した面からの距離（0 でその面の上）' : '地面からの高さ', '0'));
+  const d = parseFloat(prompt(flatFace(f) ? '選択した面からの距離（0 でその面の上）' : '地面からの高さ', '0'));
   if (!isFinite(d)) return;
-  const n = f?.normal ? V(f.normal).normalize() : new T.Vector3(0, 0, 1), o = (f?.normal ? V(f.point) : new T.Vector3()).addScaledVector(n, d);
-  S.workPlane = (!f?.normal && Math.abs(d) < 1e-9) ? null : {o, n};
+  const n = flatFace(f) ? V(f.normal).normalize() : new T.Vector3(0, 0, 1), o = (flatFace(f) ? V(f.point) : new T.Vector3()).addScaledVector(n, d);
+  S.workPlane = (!flatFace(f) && Math.abs(d) < 1e-9) ? null : {o, n};
   applyWorkPlane(); toast(S.workPlane ? '作業平面を設定しました。面のない所で描くと、この平面に描かれます' : '作業平面を地面に戻しました');
 });
 A('plane.clear', '作業平面を地面に戻す', 'スケッチ', () => { S.workPlane = null; applyWorkPlane(); toast('作業平面を地面に戻しました'); });
@@ -3316,7 +3351,7 @@ function fitClip() {
   persp.near = near; persp.far = far; persp.updateProjectionMatrix();
   ortho.near = -far; ortho.far = far; ortho.updateProjectionMatrix();
 }
-const tick = () => { orbit.update(); fitClip(); placeCtx(); drawNavGizmo(); updateViewLabel(); placeRulerLabels(); placeDimLabels(); placeConLabels(); sizeDimSprites(); R.render(scene, cam); };
+const tick = () => { orbit.update(); fitClip(); fitGridToView(); placeCtx(); drawNavGizmo(); updateViewLabel(); placeRulerLabels(); placeDimLabels(); placeConLabels(); sizeDimSprites(); R.render(scene, cam); };
 R.setAnimationLoop(tick);
 window.nerikone = {S, get cam() { return cam; }, orbit, handles, setMode, setRender, setView, frame, run, tick, registerWebMCP}; // debugging / UI tests
 
