@@ -1462,7 +1462,19 @@ function showMenu(x, y, items) {
   m.querySelectorAll('[data-i]').forEach(el => el.onclick = () => { closeMenus(); items[+el.dataset.i].run(); });
 }
 function closeMenus() { if (!$('menu').hidden) sfx('close'); $('menu').hidden = true; menuItems = null; }
-addEventListener('pointerdown', e => { if (!e.target.closest('#menu')) closeMenus(); });
+// A click outside an open menu, popover or the command search only closes it (a cancel): the click does not also reach what
+// is under it (selecting, deselecting, starting a tool, opening another menu with the right button).
+let swallow = false;
+addEventListener('pointerdown', e => {
+  const menuOpen = !$('menu').hidden, palOpen = !$('palette').hidden;
+  if (!menuOpen && !palOpen) return;
+  if (e.target.closest('#menu') || e.target.closest('#palette')) return;
+  if (menuOpen) closeMenus();
+  if (palOpen) closePalette?.();
+  swallow = true; e.preventDefault(); e.stopImmediatePropagation();
+}, true);
+for (const t of ['pointerup', 'mousedown', 'mouseup', 'click', 'contextmenu', 'dblclick'])
+  addEventListener(t, e => { if (!swallow) return; e.preventDefault(); e.stopImmediatePropagation(); if (t === 'pointerup' || t === 'click' || t === 'contextmenu') setTimeout(() => { swallow = false; }, t === 'pointerup' ? 60 : 0); }, true); // a drag gives no click: the pointer's release ends it too
 addEventListener('keydown', e => { // an open menu takes the arrow keys, Enter and Esc before anything else
   if (!menuItems || $('menu').hidden || e.target.matches?.('input,textarea,select')) return;
   const rows = [...$('menu').querySelectorAll('.mi:not(.dis)')];
@@ -2025,6 +2037,7 @@ function renderStatus() { // what tool, what is selected, units; while a drawing
 }
 
 // ------------------------------------------------------------------ command palette (actions + kernel commands)
+let closePalette = null;
 function openPalette() {
   const pal = $('palette'), q = $('pq');
   pal.hidden = false; q.value = ''; q.focus();
@@ -2040,7 +2053,8 @@ function openPalette() {
     $('plist').querySelector('.hl')?.scrollIntoView({block: 'nearest'});
   };
   const choose = c => { close(); c?.run(); };
-  const close = () => { pal.hidden = true; q.onkeydown = q.oninput = null; q.blur(); };
+  const close = () => { pal.hidden = true; q.onkeydown = q.oninput = null; q.blur(); closePalette = null; };
+  closePalette = close;
   q.oninput = () => { hl = 0; draw(); };
   q.onkeydown = e => {
     if (e.key === 'ArrowDown') { hl++; draw(); e.preventDefault(); }

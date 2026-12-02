@@ -304,3 +304,13 @@ def test_text_uses_the_systems_japanese_font_when_there_is_one():
         pytest.skip("no Japanese font on this machine")
     pixel = _vols('linear_extrude(2) text("?", size=7, font="pixel");')
     assert _vols('linear_extrude(2) text("\u3042\u65e5", size=7);') != pixel
+
+
+def test_modifiers():
+    # % is a see-through background object in a preview: not part of the result; # only highlights; * disables
+    assert _vols('cube(2); %translate([5, 0, 0]) cube(3);') == [8.0]
+    assert _vols('cube(2); #translate([5, 0, 0]) cube(3);') == [8.0, 27.0]
+    assert _vols('cube(2); *translate([5, 0, 0]) cube(3);') == [8.0]
+    # ! renders that part alone, where it stands in its own coordinates
+    assert _vols('cube(2); translate([9, 0, 0]) !cube(3); sphere(1);') == [27.0]
+    assert _bbox('cube(2); translate([9, 0, 0]) !cube(3);')[0] == [0, 0, 0]

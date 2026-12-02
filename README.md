@@ -100,6 +100,7 @@ exact arcs for upright cylinders of one height), `minkowski` (with a sphere or a
 an upright cylinder around a straight-sided prism: exact; other convex shapes: the hull of their corners), `projection`
 (`cut = true`: the exact section at z = 0; otherwise the shadow, from the tessellation, so curved outlines become short lines), `offset`, `linear_extrude` (height, center, twist, scale: one number exactly, `[x, y]` by a ruled loft), `rotate_extrude`.
 
+Modifiers: `*` disables, `%` (background) is left out of the result, `#` only highlights, `!` makes that part the whole result.
 Not supported: `import` and `surface` (they read other files). `rands` without a seed uses a fixed one, so an import always
 rebuilds the same shape. Limits: 100 KB per file, 50 files, a step budget and 120 seconds per import. Curved shapes are
 built as exact curved faces rather than the coarse polygons the language's own previews use, so volumes can differ by about 1 %.

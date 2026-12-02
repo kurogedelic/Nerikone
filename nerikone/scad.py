@@ -329,9 +329,11 @@ class Parser:
             self.next()
             return ("block", body)
         if t[0] == "op" and t[1] in ("*", "!", "#", "%"):
+            # * disables; % is background (drawn see-through in a preview, never part of the result); # only highlights;
+            # ! renders this alone (the rest of the script is ignored)
             self.next()
             s = self.stmt()
-            return ("empty",) if t[1] == "*" else s
+            return ("empty",) if t[1] in ("*", "%") else ("root", s) if t[1] == "!" else s
         if t[0] != "id":
             raise ScadError(f"unexpected {t[1]!r}")
         name = t[1]
@@ -1077,6 +1079,25 @@ def cjk_fonts():
     return _CJK_FONTS
 
 
+def _apart(a, b):
+    """Whether two shapes' boxes are clearly separated (then no Boolean between them can change either)."""
+    try:
+        A, B = a.bbox(), b.bbox()
+        alo, ahi, blo, bhi = list(A.min), list(A.max), list(B.min), list(B.max)
+    except Exception:  # noqa: BLE001 - no box: let the kernel decide
+        return False
+    size = max(max(h - l for l, h in zip(alo, ahi)), max(h - l for l, h in zip(blo, bhi)), 1e-9)
+    gap = 1e-7 * size
+    return any(ahi[i] < blo[i] - gap or bhi[i] < alo[i] - gap for i in range(min(len(alo), len(blo))))
+
+
+def _empty(shape):
+    try:
+        return not list(shape.faces())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class G:
     """One shape: dim 3 (a Part / Shell) or 2 (a Sketch in the XY plane); `meta` remembers upright cylinders for hull."""
     __slots__ = ("dim", "shape", "meta")
@@ -1098,6 +1119,10 @@ class Interp:
     def __init__(self, files, main):
         self.files = files
         self.main = main
+        self.roots = []      # shapes under a ! modifier: when there are any, they alone are the result
+        self.reuse = {}       # (module, arguments, $ variables) -> the shapes it made
+        self.settled = set()  # shapes a union left apart (they only touch): not tried again
+        self.reuse_hits = 0
         self.steps = 0
         self.loops = 0
         self.solids = 0
@@ -1391,6 +1416,10 @@ class Interp:
             return [g for r in results for g in r]
         if k == "inst":
             return self.inst(s, sc)
+        if k == "root":
+            out = self.exec(s[1], sc)
+            self.roots.extend(out)
+            return out
         raise ScadError("unsupported statement")
 
     def child_groups(self, child, sc):
@@ -1421,10 +1450,32 @@ class Interp:
                     raise ScadError("module nesting too deep")
                 inner = Scope(closure)
                 vals = [(n, self.ev(a, sc)) for n, a in args]
+                # A module called again with the same arguments, no children and the same special variables ($fn ...)
+                # makes the same shapes (the language has no side effects on geometry): reuse them. Shapes are never
+                # changed in place, so sharing them is safe; scripts that build one heavy body and then cut it several
+                # ways (front half, back half ...) build it once.
+                key = None
+                if child[0] == "empty":
+                    dollars, s_ = {}, sc
+                    while s_ is not None:
+                        for k_, v_ in s_.vars.items():
+                            if k_.startswith("$") and k_ not in dollars:
+                                dollars[k_] = v_
+                        s_ = s_.parent
+                    try:
+                        key = (id(body), id(closure), repr(vals), repr(sorted(dollars.items())))
+                    except RecursionError:
+                        key = None
+                    if key is not None and key in self.reuse:
+                        self.reuse_hits += 1
+                        return list(self.reuse[key])
                 self.bind(inner, params, vals, name)
                 inner.children = ([] if child[0] == "empty" else (child[1] if child[0] == "block" else [child]), sc)
                 inner.vars["$children"] = float(len(inner.children[0]))
-                return self.exec(body, inner)
+                out = self.exec(body, inner)
+                if key is not None and len(self.reuse) < 2000:
+                    self.reuse[key] = list(out)
+                return out
             finally:
                 self.depth -= 1
         if name == "children":
@@ -1791,20 +1842,49 @@ class Interp:
                 raise ScadError("union: cannot mix 2D and 3D shapes")
             if len(flat) == 1:
                 return flat
+            if frozenset(map(id, flat)) in self.settled:  # these already failed to join each other: do not try again
+                return flat
             acc, apart = flat[0].shape, []
             for g in flat[1:]:
                 try:
                     acc = acc.fuse(g.shape)
                 except (sm.ModelingError, ValueError, TypeError, ArithmeticError):
                     apart.append(g)  # touching only along an edge or a point: it stays a body of its own
-            return [G(flat[0].dim, acc)] + apart
-        bases = [self.boolean("union", [grp])[0] for grp in groups]
-        if len({b.dim for b in bases}) > 1:
+            out = [G(flat[0].dim, acc)] + apart
+            if apart:
+                self.settled.add(frozenset(map(id, out)))
+            return out
+        # Each operand is the union of its group; a union that left pieces apart (they only touch) keeps all of them:
+        # every piece of the base is cut (or intersected) on its own, so none is dropped.
+        parts = [self.boolean("union", [grp]) for grp in groups]
+        if len({g.dim for grp in parts for g in grp}) > 1:
             raise ScadError(f"{name}: cannot mix 2D and 3D shapes")
-        if len(bases) == 1:
-            return bases
-        kind = "cut" if name == "difference" else "intersect"
-        return [G(bases[0].dim, self.combine(kind, [b.shape for b in bases]))]
+        if len(parts) == 1:
+            return parts[0]
+        current = parts[0]
+        if name == "difference":
+            tools = [t for grp in parts[1:] for t in grp]
+            out = []
+            for piece in current:
+                shape = piece.shape
+                for t in tools:
+                    if _apart(shape, t.shape):  # a tool that does not reach the piece changes nothing: skip the kernel call
+                        continue
+                    shape = _guard(lambda: shape.cut(t.shape), "cut")
+                if not _empty(shape):
+                    out.append(G(piece.dim, shape))
+            return out
+        for grp in parts[1:]:  # intersection: what every operand shares; A & (B1 + B2) = (A & B1) + (A & B2)
+            nxt = []
+            for piece in current:
+                for t in grp:
+                    if _apart(piece.shape, t.shape):
+                        continue
+                    r = _guard(lambda: piece.shape.intersect(t.shape), "intersect")
+                    if not _empty(r):
+                        nxt.append(G(piece.dim, r))
+            current = nxt
+        return current
 
     def hull(self, flat):
         if not flat:
@@ -2025,12 +2105,36 @@ def read_files(source):
     return {"main.scad": source}, "main.scad"
 
 
+class _quiet_failures:
+    """While a script is evaluated, a Boolean that fails (two shapes that only touch: they stay apart) skips smlibpy's
+    explanation of the failure. That explanation is only text for an error message nobody reads here, and it can cost
+    seconds per failure (it classifies sample points of both operands). The Boolean itself, its retries and its result
+    are unchanged."""
+
+    def __enter__(self):
+        self.orig = getattr(sm.Part, "_boolean_hint", None)
+        if callable(self.orig):
+            sm.Part._boolean_hint = lambda *a, **k: "(not explained while importing a script)"
+
+    def __exit__(self, *exc):
+        if callable(self.orig):
+            sm.Part._boolean_hint = self.orig
+        return False
+
+
 def evaluate(source, commands=None, prefix="S"):
     """The shapes a script (or a bundle of scripts) makes: a list of Parts / Shells, one per top-level solid."""
+    with _quiet_failures():
+        return _evaluate(source)
+
+
+def _evaluate(source):
     try:
         files, main = read_files(source)
         it = Interp(files, main)
         shapes = it.run_block(it.load(main), Scope(None))
+        if it.roots:
+            shapes = it.roots
     except RecursionError:
         raise ScadError("nesting limit exceeded") from None
     if not shapes:
