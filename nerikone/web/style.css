@@ -265,6 +265,8 @@ details.more{margin-top:6px}details.more summary{cursor:pointer;color:var(--dim)
 #status .hints{display:flex;align-items:center;gap:14px;flex:1;min-width:0;overflow:hidden;
   -webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 40px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 40px),transparent)}
 #status .hints>span{flex:none}
+#status .hints .step{color:var(--fg)}
+#status .hints .kh{color:var(--dim)}
 #status .sinfo{flex:none;display:flex;align-items:center;gap:10px}
 #status .sinfo b{color:var(--fg);font-weight:500}
 #status .sinfo .tool{color:var(--acc)}

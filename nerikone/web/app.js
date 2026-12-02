@@ -1908,7 +1908,7 @@ function updateAxisChips() {
   document.querySelectorAll('[data-axbtn]').forEach(b => { b.classList.toggle('on', !!c && c.lock === b.dataset.axbtn); b.disabled = !c; });
 }
 document.addEventListener('click', e => { const b = e.target.closest('[data-axbtn]'); if (b && !b.disabled) axisCtx()?.set(b.dataset.axbtn); });
-function renderStatus() { // the state only: what tool, what is selected, how many bodies, units (no instructions)
+function renderStatus() { // what tool, what is selected, units; while a drawing tool is on, also what to do next
   const n = S.sel.faces.length + S.sel.edges.length + S.sel.bodies.length;
   const toolName = {pushpull: 'プッシュ/プル', ruler: 'ルーラー', dim: '寸法', line: 'ライン', rect: '長方形', circle: '円', poly: '多角形', orbit: 'オービット', pan: 'パン', zoom: 'ズーム'}[S.tool];
   const info = [toolName ? `<span class="tool">${esc(toolName)}</span>` : '',
@@ -1916,7 +1916,7 @@ function renderStatus() { // the state only: what tool, what is selected, how ma
     S.section ? '<span class="tool">断面表示</span>' : '', (S.modal ? S.modal.keep || S.modal.copy : S.plus && S.tool === 'pushpull') ? `<span class="tool">+ ${S.modal?.copy || S.tool !== 'pushpull' ? 'コピー' : '面を残す'}</span>` : '', S.workPlane ? '<span class="tool">作業平面</span>' : '',
     `<span>${esc(S.doc?.units || 'mm')}</span>`].filter(Boolean).join('');
   updateAxisChips();
-  $('status').innerHTML = `<button id="consolebtn" data-act="panel.console" data-tip="コンソール" data-key="${esc(KM.shortcutOf('panel.console'))}">${icon('terminal')}<span class="badge">${S.unseenErr || ''}</span></button><div class="hints"></div><div class="sinfo">${info}</div>`;
+  $('status').innerHTML = `<button id="consolebtn" data-act="panel.console" data-tip="コンソール" data-key="${esc(KM.shortcutOf('panel.console'))}">${icon('terminal')}<span class="badge">${S.unseenErr || ''}</span></button><div class="hints">${(sketchHint() || []).map((h, i) => `<span class="${i ? 'kh' : 'step'}">${h}</span>`).join('')}</div><div class="sinfo">${info}</div>`;
   $('consolebtn').classList.toggle('alert', !!S.unseenErr);
 }
 
@@ -2374,12 +2374,18 @@ function sketchPreview(cur) {
   else if (S.tool === 'line') hud((k.arcNext ? '<span class="lim">円弧</span> ' : '') + (k.seg ? `長さ ${k.seg.len.toFixed(3)} <span class="dim">· ${k.seg.angle.toFixed(0)}°${k.axis ? ' · ' + {axis: '軸', par: 'エッジに平行', perp: 'エッジに直角', lock: `${k.lock} 軸に固定`}[k.axisKind] : ''} · ${k.pts.length} 点</span>${t}` : `ライン ${k.pts.length} 点${t}`));
   else if (S.tool === 'poly') hud(`多角形 ${k.pts.length} 点${t}`);
 }
+// What to do next with the active tool, for the status bar: [the next step, then the keys that change it].
+const kb = k => `<kbd>${k}</kbd>`, OPT_KEY = /Mac|iP/.test(navigator.platform) ? 'Option' : 'Alt';
 function sketchHint() {
-  const n = S.sk?.pts.length || 0;
-  return S.tool === 'rect' ? (n ? '対角の角をクリック（幅,高さ を入力可）' : '最初の角をクリック')
-    : S.tool === 'circle' ? (n ? '半径の点をクリック（半径を入力可）' : '中心をクリック')
-    : S.tool === 'line' ? (n ? '次の点をクリック（ダブルクリック / 始点クリックで閉じて面に、<kbd>X</kbd> <kbd>Y</kbd> <kbd>Z</kbd> で軸に固定、<kbd>A</kbd> で次を円弧に、端点・中点・エッジ上に吸着、触れたエッジに平行 / 直角、長さを入力して Enter、Shift で吸着なし）' : '始点をクリック')
-    : (n ? '次の点をクリック（始点クリック / Enter で閉じる、Backspace で 1 つ戻す）' : '最初の点をクリック');
+  const n = S.sk?.pts.length || 0, esc_ = `${kb('Esc')} やめる`;
+  if (S.tool === 'rect') return n ? ['対角の角をクリック', `数値で 幅,高さ を入力して ${kb('Enter')}`, esc_] : ['長方形の最初の角をクリック', 'スケッチは面の上にも描けます'];
+  if (S.tool === 'circle') return n ? ['半径の位置をクリック', `数値で半径を入力して ${kb('Enter')}`, esc_] : ['円の中心をクリック', 'スケッチは面の上にも描けます'];
+  if (S.tool === 'line' && S.sk?.arcEnd) return ['円弧のふくらみをクリック', esc_];
+  if (S.tool === 'line') return n ? ['次の点をクリック', 'ダブルクリックで終了', '始点をクリックで閉じて面に', `${kb('X')} ${kb('Y')} ${kb('Z')} 軸に固定`, `${kb('A')} 次を円弧に`,
+    `長さを入力して ${kb('Enter')}`, `${kb('Shift')} 吸着なし`, esc_] : ['線の始点をクリック', '面の端から端へ引くと面を分割できます', `${kb('Shift')} 吸着なし`];
+  if (S.tool === 'poly') return n ? ['次の点をクリック', `始点をクリックか ${kb('Enter')} で閉じる`, `${kb('Backspace')} 1 つ戻す`, esc_] : ['多角形の最初の点をクリック'];
+  if (S.tool === 'pushpull' && !S.modal) return ['平らな面かスケッチをクリック', 'ダブルクリックで前回と同じ距離', `${kb(OPT_KEY)} 面を残す`];
+  return null;
 }
 // A first point snapped to an edge or a corner lies on several faces. Which one is meant shows only when the pointer
 // moves on, so until the second point the plane follows the face under the pointer (if it contains the first point).
