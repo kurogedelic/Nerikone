@@ -1254,7 +1254,10 @@ function create(id, ground) {
       const x = Math.abs(n.z) > 0.9 ? ref : new T.Vector3().crossVectors(ref, n).normalize(); // upright text on walls
       Object.assign(params, {origin: f.point.map(c => +c.toFixed(5)), normal: arr(n).map(c => +c.toFixed(6)), xdir: arr(x).map(c => +c.toFixed(6)), on_body: f.body});
     } else params.origin = ground ? [+ground.x.toFixed(2), +ground.y.toFixed(2), 0] : [0, 0, 0];
-    if (id === 'sketch.text') params.size = +Math.max(0.2, Math.min(5, (f?.normal ? diagOf(f.body) : 10) / 12)).toFixed(2); // readable on the face it goes on
+    const span = f?.normal ? diagOf(f.body) : Math.max(4, boxOf(Object.keys(S.groups)).isEmpty() ? 4 : diagOf(Object.keys(S.doc.bodies).at(-1)));
+    const unit = niceNum(span / 16); // shapes sized to the face they go on (or to the model)
+    Object.assign(params, {'sketch.text': {size: unit}, 'sketch.slot': {length: niceNum(unit * 4), width: unit}, 'sketch.ngon': {radius: niceNum(unit * 1.5)},
+      'sketch.ellipse': {x_radius: niceNum(unit * 2), y_radius: unit}}[id] || {});
     return commit(id, params).then(d => { // the words are what changes first: put the cursor in that field
       if (d && id === 'sketch.text') setTimeout(() => { const t = $('p_text'); if (t) { t.focus(); t.select(); } }, 50);
       return d;
@@ -1617,7 +1620,7 @@ function renderInspector() {
         <div class="ibtns">${Object.keys(FINISH).map(k => `<button data-fin="${k}" class="${k === fin ? 'on' : ''}">${esc(FINISH_JA[k])}</button>`).join('')}</div>`);
     }
   }
-  if (!S.form && !bodies.length) {
+  if (!S.form && !bodies.length && !f) { // nothing selected and no step shown: the document
     ic = 'doc'; title = S.docName && S.docName !== 'nerikone' ? S.docName : '名称未設定'; sub = 'ドキュメント';
     const all = Object.values(S.doc.bodies);
     h += `<div class="isec"><div class="irow"><span>単位</span><select id="i_units">${['mm', 'cm', 'm', 'in'].map(k => `<option ${k === u ? 'selected' : ''}>${k}</option>`).join('')}</select></div></div>`;
@@ -1656,6 +1659,10 @@ function defaultsFromSelection(cmd) {
     return {group: 'Group' + i, bodies: selBodies()};
   }
   if (cmd.id === 'asm.move') return {group: Object.keys(S.doc.groups || {}).at(-1) || selBodies()[0] || '', translate: [0, 0, 0], rotate: [0, 0, 0], pivot: selBodies().length ? arr(pivotOf(selBodies())) : [0, 0, 0]};
+  if (cmd.id === 'face.hole') { // a hole sized to the body (a 40 mm plate: a 1 mm radius), placed where the face was clicked
+    const f = S.sel.faces.at(-1), r = niceNum(diagOf(f?.body) / 40);
+    return {body: f?.body || '', at: f?.point || null, radius: r, depth: 0, kind: 'simple', head_radius: niceNum(r * 1.8), head_depth: r, angle: 90};
+  }
   if (cmd.id === 'asm.mate') { // the first face picked is on the body that moves, the second on the one that stays
     const [a, b] = S.sel.faces, round = f => f && S.doc.bodies[f.body] && !f.normal;
     return {body: a?.body || '', at: a?.point || null, target: b?.body || '', target_at: b?.point || null, kind: round(a) && round(b) ? 'concentric' : 'flush', offset: 0, center: false};
@@ -1809,8 +1816,13 @@ function numInput(id, v, step, title) {
   const shown = typeof v === 'number' ? +v.toFixed(6) : v;
   return `<input id="${id}" class="num ${isExpr(v) ? 'expr' : ''}" type="text" inputmode="decimal" data-step="${step}" value="${esc(String(shown ?? ''))}" ${title ? `title="${title}"` : ''} spellcheck="false">`;
 }
+const SHOW_IF = {'face.hole': {head_radius: v => v.kind !== 'simple', head_depth: v => v.kind === 'counterbore', angle: v => v.kind === 'countersink'}};
+// a round number near x (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8 times a power of ten): a starting size that reads well
+const niceNum = x => { if (!(x > 0)) return 1; const e = 10 ** Math.floor(Math.log10(x)), m = x / e; return +([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(k => k >= m * 0.999) * e).toPrecision(3); };
 function renderForm(el, cmd, values, onSubmit, label, live, feature) {
-  const bodies = Object.keys(S.doc.bodies), simple = q => ['float', 'int', 'bool', 'enum', 'body', 'vec3', 'str'].includes(q.type);
+  // the plane a sketch sits on is set by where it was drawn: those fields go under Data, the shape's own sizes come first
+  const PLANE_KEYS = new Set(['origin', 'normal', 'xdir', 'on_body']);
+  const bodies = Object.keys(S.doc.bodies), simple = q => ['float', 'int', 'bool', 'enum', 'body', 'vec3', 'str'].includes(q.type) && !(PLANE_KEYS.has(q.name) && cmd.params.some(z => z.name === 'xdir'));
   const inputFor = q => {
     const v = values[q.name] ?? q.default, id = 'p_' + q.name;
     let input;
@@ -1825,7 +1837,7 @@ function renderForm(el, cmd, values, onSubmit, label, live, feature) {
   };
   const field = q => {
     const name = DIM_JA[q.name] || q.name;
-    return `<div class="field ${simple(q) ? '' : 'wide'}"><label ${q.type === 'float' || q.type === 'int' ? 'class="scrub"' : ''} data-tip="${esc(q.name)}" data-sub="${esc(q.doc || '')}">${esc(name)}</label>${inputFor(q)}</div>`;
+    return `<div class="field ${simple(q) ? '' : 'wide'}" data-field="${esc(q.name)}"><label ${q.type === 'float' || q.type === 'int' ? 'class="scrub"' : ''} data-tip="${esc(q.name)}" data-sub="${esc(q.doc || '')}">${esc(name)}</label>${inputFor(q)}</div>`;
   };
   const cp = live && SKETCH_CMDS.has(cmd.id) ? conPanel(feature) : null;
   const shown = cmd.params.filter(q => q.type !== 'blob' && !(live && q.name === 'name') && !(cp && q.name === 'constraints'));
@@ -1852,6 +1864,12 @@ function renderForm(el, cmd, values, onSubmit, label, live, feature) {
     diag.addEventListener('input', redraw);
     diag.addEventListener('focusin', e => { const n = e.target.closest('.slot')?.dataset.slot; if (n) diag.dataset.hl = n; });
     diag.addEventListener('focusout', () => { delete diag.dataset.hl; });
+  }
+  const when = SHOW_IF[cmd.id];
+  if (when) { // fields that only matter for some choices (a counterbore's depth for a counterbore) show only then
+    const apply = () => { const v = Object.fromEntries(cmd.params.filter(q => q.type === 'enum' || q.type === 'bool').map(q => [q.name, $('p_' + q.name)?.type === 'checkbox' ? $('p_' + q.name).checked : $('p_' + q.name)?.value ?? values[q.name] ?? q.default]));
+      for (const [n, ok] of Object.entries(when)) { const fe = el.querySelector(`[data-field="${n}"]`); if (fe) fe.hidden = !ok(v); } };
+    apply(); el.querySelectorAll('select,input[type=checkbox]').forEach(i => i.addEventListener('change', apply));
   }
   const read = () => {
     const out = {};
