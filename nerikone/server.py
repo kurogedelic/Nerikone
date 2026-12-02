@@ -18,7 +18,6 @@ import os
 import pathlib
 import re
 import secrets
-import select
 import shutil
 import signal
 import socket
@@ -80,10 +79,13 @@ _NOW = {"s": None, "v": 0}          # the session of the request being served, a
 SID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+TELL = "\x1eNK "  # marks a report line (on Windows the reports share the worker's standard output with its prints)
+
+
 def _tell(line):
     if GUARD["fd"] is not None:
         try:
-            os.write(GUARD["fd"], (line + "\n").encode())
+            os.write(GUARD["fd"], (TELL + line + "\n").encode())
         except OSError:
             pass
 
@@ -466,13 +468,17 @@ def watch_and_reload():
 
 def supervise(limit):
     """Own the listening socket, run the server as a worker, and replace the worker when a request overruns `limit`
-    seconds or the worker dies. Requests that arrive meanwhile wait on the socket."""
+    seconds or the worker dies. Requests that arrive meanwhile wait on the socket.
+    POSIX: the worker inherits the socket and a pipe for its reports. Windows (no inherited descriptors): the socket goes
+    over with socket.share, and the reports come on the worker's standard output, marked, among its prints."""
     port, host = int(_arg("--port", "8765")), _arg("--host", "127.0.0.1")
     sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
     sock.listen(128)
-    sock.set_inheritable(True)
+    win = os.name == "nt"
+    if not win:
+        sock.set_inheritable(True)
     d = pathlib.Path(tempfile.mkdtemp(prefix="nerikone-guard-"))
     for sub in ("sessions", "blobs", "notices"):
         (d / sub).mkdir()
@@ -491,34 +497,56 @@ def supervise(limit):
             if len(starts) == 6 and starts[-1] - starts[0] < 20:
                 print("guard: the server keeps failing to start; giving up", flush=True)
                 return 1
-            r, w = os.pipe()
-            os.set_inheritable(w, True)
-            args = [a for a in sys.argv[1:] if not a.startswith(("--guard-", "--listen-fd="))]
-            proc = state["proc"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), *args, "--worker", f"--guard-dir={d}", f"--guard-fd={w}",
-                                                     f"--listen-fd={sock.fileno()}"], pass_fds=[w, sock.fileno()])
-            os.close(w)
-            busy, sid, what, buf, why = None, None, "", b"", None
-            while proc.poll() is None:
-                if select.select([r], [], [], 0.5)[0]:
-                    chunk = os.read(r, 4096)
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        line = line.decode("utf-8", "replace")
-                        if line.startswith("B "):
-                            busy, sid, what = time.time(), None, line[2:]
-                        elif line.startswith("S "):
-                            sid = line[2:]
-                        elif line.startswith("C "):
-                            what = line[2:]
-                        elif line == "E":
-                            busy = None
+            args = [a for a in sys.argv[1:] if not a.startswith(("--guard-", "--listen-"))]
+            cmd = [sys.executable, os.path.abspath(__file__), *args, "--worker", f"--guard-dir={d}"]
+            if win:
+                proc = subprocess.Popen(cmd + ["--guard-fd=1", "--listen-share"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                data = sock.share(proc.pid)
+                proc.stdin.write(len(data).to_bytes(4, "big") + data)
+                proc.stdin.close()
+                reports = proc.stdout
+            else:
+                r, w = os.pipe()
+                os.set_inheritable(w, True)
+                proc = subprocess.Popen(cmd + [f"--guard-fd={w}", f"--listen-fd={sock.fileno()}"], pass_fds=[w, sock.fileno()])
+                os.close(w)
+                reports = os.fdopen(r, "rb")
+            state["proc"] = proc
+            lines = collections.deque()  # filled by a thread: a pipe cannot be waited on with a time-out on every system
+
+            def read(f=reports):
+                for raw in iter(f.readline, b""):
+                    lines.append(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            busy, sid, what, why = None, None, "", None
+            while True:
+                alive = proc.poll() is None
+                while lines:
+                    line = lines.popleft()
+                    if not line.startswith(TELL):
+                        print(line, flush=True)  # the worker's own output (Windows)
+                        continue
+                    line = line[len(TELL):]
+                    if line.startswith("B "):
+                        busy, sid, what = time.time(), None, line[2:]
+                    elif line.startswith("S "):
+                        sid = line[2:]
+                    elif line.startswith("C "):
+                        what = line[2:]
+                    elif line == "E":
+                        busy = None
+                if not alive:
+                    break
                 if busy is not None and limit and time.time() - busy > limit and not state["stop"]:
                     why = f"timeout: {what}"
                     print(f"guard: a request ran over {limit:g} s ({what}); restarting the server", flush=True)
                     proc.kill()
                     proc.wait()
-            os.close(r)
+                    break
+                time.sleep(0.2)
+            reader.join(2)
+            reports.close()
             if state["stop"] or (proc.returncode == 0 and why is None):
                 return 0
             if why is None:
@@ -543,8 +571,16 @@ def _leave_with_parent():
 
 if __name__ == "__main__":
     LIMIT = float(_arg("--time-limit", "60" if PUBLIC else "180"))
-    if LIMIT > 0 and "--worker" not in sys.argv and "--no-guard" not in sys.argv and os.name != "nt":
-        sys.exit(supervise(LIMIT))
+    if LIMIT > 0 and "--worker" not in sys.argv and "--no-guard" not in sys.argv:
+        try:
+            code = supervise(LIMIT)
+        except Exception as e:  # the guard must never cost the server: without it, it runs as it always did
+            print(f"guard: could not start ({type(e).__name__}: {e}); running without the time limit", flush=True)
+            code = None
+        if code == 0:
+            sys.exit(0)
+        if code == 1:
+            print("guard: running without the time limit", flush=True)
     restored = any(a.startswith("--restore=") for a in sys.argv)
     for a in sys.argv:
         if a.startswith("--guard-dir="):
@@ -573,7 +609,15 @@ if __name__ == "__main__":
     print(f"Nerikone{' (public)' if PUBLIC else ''}: http://{host}:{port}{BASE or ''}/")
     ThreadingHTTPServer.allow_reuse_address = True
     listen = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--listen-fd=")), None)
-    if listen is None:
+    if "--listen-share" in sys.argv:  # Windows: the supervisor's socket, sent over standard input
+        n = int.from_bytes(sys.stdin.buffer.read(4), "big")
+        shared = socket.fromshare(sys.stdin.buffer.read(n))
+        srv = ThreadingHTTPServer((host, port), H, bind_and_activate=False)
+        srv.socket.close()
+        srv.socket = shared
+        srv.server_address = srv.socket.getsockname()[:2]
+        srv.serve_forever()
+    elif listen is None:
         ThreadingHTTPServer((host, port), H).serve_forever()
     else:  # the supervisor's socket: connections made while a worker is being replaced wait on it
         srv = ThreadingHTTPServer((host, port), H, bind_and_activate=False)

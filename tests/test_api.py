@@ -209,15 +209,16 @@ class Visitor:
             return json.loads(r.read())
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the supervisor needs inherited sockets")
 def test_a_request_over_the_time_limit_is_stopped_and_every_document_survives():
-    p, url = _start("--public", "--time-limit", "1")
+    # 3 s: the steps before the slow one stay well inside it even on a slow CI machine; the slow one (raising 400
+    # letters into solids) takes several times that anywhere
+    p, url = _start("--public", "--time-limit", "3")
     try:
         ann, bob = Visitor(url), Visitor(url)
         ann.call("/api/exec", {"cmd": "body.box", "params": {"name": "Anns"}})
         bob.call("/api/exec", {"cmd": "body.box", "params": {"name": "Bobs"}})
         bob.call("/api/exec", {"cmd": "sketch.text", "params": {"name": "T", "text": "NERIKONE " * 45, "size": 5, "origin": [0, 0, 30]}})
-        with pytest.raises(OSError):  # raising 400 letters into solids takes several seconds: the connection is dropped
+        with pytest.raises(OSError):  # the connection is dropped when the worker is replaced
             bob.call("/api/exec", {"cmd": "region.extrude", "params": {"body": "T", "amount": 2, "mode": "new"}})
         state = bob.call("/api/state?scene=0", timeout=30)  # waits on the socket until the new worker is up
         assert state["notice"] == "timeout: region.extrude"
@@ -234,7 +235,7 @@ def test_a_request_over_the_time_limit_is_stopped_and_every_document_survives():
         p.wait(10)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the supervisor needs inherited sockets")
+@pytest.mark.skipif(os.name == "nt", reason="finds the worker with pgrep")
 def test_the_server_comes_back_after_its_worker_dies():
     p, url = _start()
     try:
@@ -250,6 +251,7 @@ def test_the_server_comes_back_after_its_worker_dies():
         p.wait(10)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="finds the worker with pgrep")
 def test_the_guard_can_be_turned_off():
     p, url = _start("--time-limit", "0")
     try:

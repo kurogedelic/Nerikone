@@ -27,3 +27,16 @@ jobs:
           npm init -y > /dev/null
           npm install --no-audit --no-fund @classcad/smlibwasm@0.6.2 pyodide@314.0.8
       - run: python -m pytest
+
+  # The server's time limit runs a supervisor and a worker process, which hand the listening socket over differently on
+  # Windows (socket.share): run the server tests there too.
+  server-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r nerikone/requirements.txt pytest
+      - run: python -m pytest tests/test_api.py -v
