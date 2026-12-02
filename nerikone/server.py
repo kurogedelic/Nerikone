@@ -3,14 +3,25 @@
   .venv/bin/python nerikone/server.py                 # local: one shared document  -> http://localhost:8765
   .venv/bin/python nerikone/server.py --public        # web: one document per visitor, with limits
 Options: --port N, --host ADDR (default 127.0.0.1), --base /prefix (serve under a sub-path), --debug,
---reload (development: restart when kernel.py / server.py / vrml.py change, keeping the open document).
+--reload (development: restart when kernel.py / server.py / vrml.py change, keeping the open document),
+--time-limit N (seconds one request may take: 180 locally, 60 with --public; 0 turns the guard off).
+
+The time limit needs a second process, because a kernel call cannot be interrupted from inside: this file first runs
+as a small supervisor that owns the listening socket and starts the real server as a worker. The worker reports when a
+request begins and ends and saves each document after every change; when a request runs over the limit (or the kernel
+crashes) the supervisor replaces the worker, which loads the documents as they were before that request.
 Standard library only (plus smlibpy through kernel.py).
 """
 import collections
 import json
 import os
 import pathlib
+import re
 import secrets
+import select
+import shutil
+import signal
+import socket
 import sys
 import subprocess
 import tempfile
@@ -63,9 +74,100 @@ def build_id():
 
 LOCK = threading.Lock()  # one kernel operation at a time (the kernel is not known to be thread-safe)
 
+# ---- the worker's side of the time limit: tell the supervisor what is running, keep the documents on disk
+GUARD = {"dir": None, "fd": None}   # set from --guard-dir / --guard-fd when a supervisor started this process
+_NOW = {"s": None, "v": 0}          # the session of the request being served, and its version when the request began
+SID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _tell(line):
+    if GUARD["fd"] is not None:
+        try:
+            os.write(GUARD["fd"], (line + "\n").encode())
+        except OSError:
+            pass
+
+
+class working:
+    """`with working(path):` serves one API request: one at a time, announced to the supervisor, and the document saved
+    afterwards if the request changed it."""
+
+    def __init__(self, what):
+        self.what = what
+
+    def __enter__(self):
+        LOCK.acquire()
+        _NOW.update(s=None, v=0)
+        _tell("B " + self.what.replace("\n", " ")[:120])
+
+    def __exit__(self, *exc):
+        try:
+            s = _NOW["s"]
+            if s is not None and s.version != _NOW["v"]:
+                persist(s)
+        finally:
+            _tell("E")
+            LOCK.release()
+        return False
+
+
+def persist(s):
+    """Write a session's document where the next worker finds it (imported files once, by their hash)."""
+    d = GUARD["dir"]
+    if d is None:
+        return
+    try:
+        doc = s.doc.to_json(with_blobs=False)
+        used = sorted({f["params"].get("blob") for f in doc["features"] if f["cmd"] == "file.import"} - {None})
+        for h in used:
+            f = d / "blobs" / str(h)
+            if SID_OK.match(str(h)) and not f.exists() and h in K.BLOBS:
+                f.write_bytes(K.BLOBS[h])
+        tmp = d / "sessions" / (s.sid + ".tmp")
+        tmp.write_text(json.dumps({"version": s.version, "doc": doc, "blobs": used}), encoding="utf-8")
+        os.replace(tmp, d / "sessions" / (s.sid + ".json"))
+    except Exception as e:  # saving a copy must never fail the request it follows
+        print(f"guard: could not save {s.sid}: {e}", flush=True)
+
+
+def revive(s):
+    """Load the document a previous worker saved for this session, if there is one."""
+    d = GUARD["dir"]
+    f = d / "sessions" / (s.sid + ".json") if d is not None else None
+    if f is None or not f.exists():
+        return False
+    try:
+        saved = json.loads(f.read_text(encoding="utf-8"))
+        for h in saved.get("blobs", []):
+            b = d / "blobs" / str(h)
+            if SID_OK.match(str(h)) and h not in K.BLOBS and b.exists():
+                K.BLOBS[h] = b.read_bytes()
+        s.doc.load_json(saved["doc"])
+        s.doc.undo_stack.clear()
+        s.version = int(saved.get("version", 0)) + 1  # viewers see a new version and fetch the model again
+        return True
+    except Exception as e:
+        print(f"guard: could not restore {s.sid}: {e}", flush=True)
+        return False
+
+
+def notice_for(s):
+    """What the supervisor left for this session (a request it had to stop), once."""
+    d = GUARD["dir"]
+    f = d / "notices" / s.sid if d is not None else None
+    if f is None or not f.exists():
+        return None
+    try:
+        msg = f.read_text(encoding="utf-8")
+        f.unlink()
+        return msg
+    except OSError:
+        return None
+
 
 class Session:
-    def __init__(self):
+    def __init__(self, sid="shared"):
+        self.sid = sid
         self.doc = K.Document()
         self.version = 0
         self.errors: collections.deque = collections.deque(maxlen=200)
@@ -79,26 +181,42 @@ SHARED = Session()  # local mode: everyone (the viewer, agents over MCP) edits t
 def session_for(handler) -> tuple[Session, str | None]:
     """The caller's session, and a cookie to set when a new one was made (public mode only)."""
     if not PUBLIC:
+        _NOW.update(s=SHARED, v=SHARED.version)
+        _tell("S shared")
         return SHARED, None
     sid = None
     for part in (handler.headers.get("Cookie") or "").split(";"):
         k, _, v = part.strip().partition("=")
         if k == "nk_sid" and v in SESSIONS:
             sid = v
+        elif k == "nk_sid" and SID_OK.match(v) and GUARD["dir"] is not None and (GUARD["dir"] / "sessions" / (v + ".json")).exists():
+            _tell("S " + v)  # a visitor from before a restart: their document comes back (and loading it is on their clock)
+            SESSIONS[v] = Session(v)
+            revive(SESSIONS[v])
+            sid = v
     now = time.time()
     for k in [k for k, s in SESSIONS.items() if now - s.seen > SESSION_IDLE]:
-        del SESSIONS[k]
+        forget(k)
     if sid is None:
         if len(SESSIONS) >= MAX_SESSIONS:  # drop the least recently used
-            del SESSIONS[min(SESSIONS, key=lambda k: SESSIONS[k].seen)]
+            forget(min(SESSIONS, key=lambda k: SESSIONS[k].seen))
         sid = secrets.token_urlsafe(18)
-        SESSIONS[sid] = Session()
+        SESSIONS[sid] = Session(sid)
         cookie = f"nk_sid={sid}; Path={BASE or '/'}; HttpOnly; SameSite=Lax; Max-Age={SESSION_IDLE}"
     else:
         cookie = None
     s = SESSIONS[sid]
     s.seen = now
+    _NOW.update(s=s, v=s.version)
+    _tell("S " + sid)
     return s, cookie
+
+
+def forget(sid):
+    SESSIONS.pop(sid, None)
+    if GUARD["dir"] is not None and SID_OK.match(sid):
+        for f in (GUARD["dir"] / "sessions" / (sid + ".json"), GUARD["dir"] / "notices" / sid):
+            f.unlink(missing_ok=True)
 
 
 def trim_blobs():
@@ -127,6 +245,9 @@ def log_error(s: Session, path, body, msg):
 
 def state(s: Session, with_scene=True):
     d = {"version": s.version, "doc": s.doc.summary(), "public": PUBLIC, "desktop": DESKTOP}
+    note = notice_for(s)
+    if note:
+        d["notice"] = note
     if with_scene:
         d["scene"] = K.scene(s.doc.bodies)
     return d
@@ -186,7 +307,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, b"ok", "text/plain")
         if path.startswith("/api/"):
             try:
-                with LOCK:
+                with working("GET " + path):
                     s, self.cookie = session_for(self)
                     doc = s.doc
                     if path == "/api/commands":
@@ -228,7 +349,7 @@ class H(BaseHTTPRequestHandler):
         path, q = self._path()
         body, s = None, SHARED
         try:
-            with LOCK:
+            with working("POST " + path):
                 s, self.cookie = session_for(self)
                 doc = s.doc
                 full = PUBLIC and len(doc.features) >= MAX_FEATURES
@@ -259,6 +380,7 @@ class H(BaseHTTPRequestHandler):
                     if body.get("preview"):
                         return self._json({"scene": K.scene(doc.preview(body["cmd"], body.get("params", {})))})
                     before = set(doc.bodies)
+                    _tell("C " + str(body.get("cmd"))[:60])
                     f = doc.execute(body["cmd"], body.get("params", {}))
                     s.version += 1
                     return self._json({"feature": f, **K.made_and_gone(before, doc.bodies), **state(s)})
@@ -306,12 +428,19 @@ def watch_and_reload():
     The viewer files (web/) need no restart: reload the page."""
     here = pathlib.Path(__file__).parent
     files = [here / n for n in ("kernel.py", "server.py", "vrml.py", "meshio.py", "constraints.py", "expr.py", "scad.py", "api.py")]
-    stamp = lambda: [f.stat().st_mtime if f.exists() else 0 for f in files]
+    def stamp():
+        try:
+            return [f.stat().st_mtime if f.exists() else 0 for f in files]
+        except OSError:  # the disk went away for a moment (an external drive): keep watching
+            return None
     seen = stamp()
     while True:
         time.sleep(1)
         now = stamp()
-        if now == seen:
+        if now is None or now == seen:
+            continue
+        if seen is None:  # first look after the disk came back: this is the state to compare with
+            seen = now
             continue
         time.sleep(0.3)  # let the editor finish writing
         try:
@@ -335,7 +464,97 @@ def watch_and_reload():
         os.execv(sys.executable, [sys.executable, *args])
 
 
+def supervise(limit):
+    """Own the listening socket, run the server as a worker, and replace the worker when a request overruns `limit`
+    seconds or the worker dies. Requests that arrive meanwhile wait on the socket."""
+    port, host = int(_arg("--port", "8765")), _arg("--host", "127.0.0.1")
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(128)
+    sock.set_inheritable(True)
+    d = pathlib.Path(tempfile.mkdtemp(prefix="nerikone-guard-"))
+    for sub in ("sessions", "blobs", "notices"):
+        (d / sub).mkdir()
+    state = {"proc": None, "stop": False}
+
+    def stop(*_):
+        state["stop"] = True
+        if state["proc"] is not None and state["proc"].poll() is None:
+            state["proc"].terminate()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    starts = collections.deque(maxlen=6)
+    try:
+        while not state["stop"]:
+            starts.append(time.time())
+            if len(starts) == 6 and starts[-1] - starts[0] < 20:
+                print("guard: the server keeps failing to start; giving up", flush=True)
+                return 1
+            r, w = os.pipe()
+            os.set_inheritable(w, True)
+            args = [a for a in sys.argv[1:] if not a.startswith(("--guard-", "--listen-fd="))]
+            proc = state["proc"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), *args, "--worker", f"--guard-dir={d}", f"--guard-fd={w}",
+                                                     f"--listen-fd={sock.fileno()}"], pass_fds=[w, sock.fileno()])
+            os.close(w)
+            busy, sid, what, buf, why = None, None, "", b"", None
+            while proc.poll() is None:
+                if select.select([r], [], [], 0.5)[0]:
+                    chunk = os.read(r, 4096)
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.decode("utf-8", "replace")
+                        if line.startswith("B "):
+                            busy, sid, what = time.time(), None, line[2:]
+                        elif line.startswith("S "):
+                            sid = line[2:]
+                        elif line.startswith("C "):
+                            what = line[2:]
+                        elif line == "E":
+                            busy = None
+                if busy is not None and limit and time.time() - busy > limit and not state["stop"]:
+                    why = f"timeout: {what}"
+                    print(f"guard: a request ran over {limit:g} s ({what}); restarting the server", flush=True)
+                    proc.kill()
+                    proc.wait()
+            os.close(r)
+            if state["stop"] or (proc.returncode == 0 and why is None):
+                return 0
+            if why is None:
+                why = f"crash: {what}" if busy is not None else None
+                print(f"guard: the server stopped (exit {proc.returncode}); starting it again", flush=True)
+            if why and sid and SID_OK.match(sid):
+                (d / "notices" / sid).write_text(why, encoding="utf-8")
+        return 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+        sock.close()
+
+
+def _leave_with_parent():
+    """A worker whose supervisor is gone has nobody to serve: leave."""
+    parent = os.getppid()
+    while True:
+        time.sleep(2)
+        if os.getppid() != parent:
+            os._exit(0)
+
+
 if __name__ == "__main__":
+    LIMIT = float(_arg("--time-limit", "60" if PUBLIC else "180"))
+    if LIMIT > 0 and "--worker" not in sys.argv and "--no-guard" not in sys.argv and os.name != "nt":
+        sys.exit(supervise(LIMIT))
+    restored = any(a.startswith("--restore=") for a in sys.argv)
+    for a in sys.argv:
+        if a.startswith("--guard-dir="):
+            GUARD["dir"] = pathlib.Path(a.split("=", 1)[1])
+        if a.startswith("--guard-fd="):
+            GUARD["fd"] = int(a.split("=", 1)[1])
+    if GUARD["dir"] is not None:
+        threading.Thread(target=_leave_with_parent, daemon=True).start()
+        if not PUBLIC and not restored and revive(SHARED):
+            print(f"guard: document restored ({len(SHARED.doc.features)} steps)", flush=True)
     for a in sys.argv:
         if a.startswith("--restore="):  # coming back from a --reload restart
             keep = pathlib.Path(a.split("=", 1)[1])
@@ -353,4 +572,12 @@ if __name__ == "__main__":
     host = _arg("--host", "127.0.0.1")
     print(f"Nerikone{' (public)' if PUBLIC else ''}: http://{host}:{port}{BASE or ''}/")
     ThreadingHTTPServer.allow_reuse_address = True
-    ThreadingHTTPServer((host, port), H).serve_forever()
+    listen = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--listen-fd=")), None)
+    if listen is None:
+        ThreadingHTTPServer((host, port), H).serve_forever()
+    else:  # the supervisor's socket: connections made while a worker is being replaced wait on it
+        srv = ThreadingHTTPServer((host, port), H, bind_and_activate=False)
+        srv.socket.close()
+        srv.socket = socket.socket(fileno=listen)
+        srv.server_address = srv.socket.getsockname()[:2]
+        srv.serve_forever()

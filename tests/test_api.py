@@ -175,3 +175,83 @@ def test_exec_reports_bodies_made_and_used_up():
     assert len(made) == 2 and d["removed"] == [] and all(n in d["doc"]["bodies"] for n in made)
     code, d = call("POST", "/api/exec", {"cmd": "body.boolean", "params": {"kind": "union", "target": "Box1", "tools": made[:1]}})
     assert d["created"] == [] and d["removed"] == made[:1]
+
+
+# ---------------------------------------------------------------- the time limit (a supervisor replaces a stuck server)
+
+def _start(*args):
+    port = free_port()
+    p = subprocess.Popen([sys.executable, str(ROOT / "nerikone" / "server.py"), "--port", str(port), *args],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "PYTHONUNBUFFERED": "1"}, cwd=ROOT)
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(url + "/api/version", timeout=1)
+            return p, url
+        except OSError:
+            time.sleep(0.1)
+    p.kill()
+    pytest.fail("server did not start")
+
+
+class Visitor:
+    """One browser: keeps its session cookie."""
+
+    def __init__(self, url):
+        self.url, self.cookie = url, None
+
+    def call(self, path, body=None, timeout=60):
+        req = urllib.request.Request(self.url + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **({"Cookie": self.cookie} if self.cookie else {})})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.headers.get("Set-Cookie"):
+                self.cookie = r.headers["Set-Cookie"].split(";")[0]
+            return json.loads(r.read())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the supervisor needs inherited sockets")
+def test_a_request_over_the_time_limit_is_stopped_and_every_document_survives():
+    p, url = _start("--public", "--time-limit", "1")
+    try:
+        ann, bob = Visitor(url), Visitor(url)
+        ann.call("/api/exec", {"cmd": "body.box", "params": {"name": "Anns"}})
+        bob.call("/api/exec", {"cmd": "body.box", "params": {"name": "Bobs"}})
+        bob.call("/api/exec", {"cmd": "sketch.text", "params": {"name": "T", "text": "NERIKONE " * 45, "size": 5, "origin": [0, 0, 30]}})
+        with pytest.raises(OSError):  # raising 400 letters into solids takes several seconds: the connection is dropped
+            bob.call("/api/exec", {"cmd": "region.extrude", "params": {"body": "T", "amount": 2, "mode": "new"}})
+        state = bob.call("/api/state?scene=0", timeout=30)  # waits on the socket until the new worker is up
+        assert state["notice"] == "timeout: region.extrude"
+        assert [f["cmd"] for f in state["doc"]["features"]] == ["body.box", "sketch.text"]
+        assert "notice" not in bob.call("/api/state?scene=0")  # told once
+        other = ann.call("/api/state?scene=0")
+        assert list(other["doc"]["bodies"]) == ["Anns"] and "notice" not in other
+        assert "feature" in ann.call("/api/exec", {"cmd": "body.sphere", "params": {}})  # and the server works on
+    finally:
+        p.terminate()
+        p.wait(10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the supervisor needs inherited sockets")
+def test_the_server_comes_back_after_its_worker_dies():
+    p, url = _start()
+    try:
+        v = Visitor(url)
+        v.call("/api/exec", {"cmd": "body.box", "params": {}})
+        kids = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+        assert kids, "the server runs as a worker under a supervisor"
+        os.kill(int(kids[0]), 9)
+        state = v.call("/api/state?scene=0", timeout=30)
+        assert [f["cmd"] for f in state["doc"]["features"]] == ["body.box"]
+    finally:
+        p.terminate()
+        p.wait(10)
+
+
+def test_the_guard_can_be_turned_off():
+    p, url = _start("--time-limit", "0")
+    try:
+        assert subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split() == []
+        assert "feature" in Visitor(url).call("/api/exec", {"cmd": "body.box", "params": {}})
+    finally:
+        p.terminate()
+        p.wait(10)

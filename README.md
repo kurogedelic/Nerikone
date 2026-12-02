@@ -10,6 +10,10 @@ python3 -m venv .venv && .venv/bin/pip install -r nerikone/requirements.txt
 .venv/bin/python nerikone/server.py      # http://localhost:8765
 ```
 
+One request may take 180 seconds (60 on the web version; `--time-limit N` changes it, `0` turns it off). A request that runs
+over, or a kernel crash, costs only that request: a small supervisor process replaces the server, which comes back with every
+document as it was just before, and the viewer says what was stopped (the undo history starts again).
+
 While changing the code, add `--reload`: the server restarts when the Python files change and keeps the open document
 (for the viewer files, reloading the page is enough).
 

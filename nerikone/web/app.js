@@ -281,6 +281,12 @@ function frame(names) {
 
 async function load() { applyState(await get('api/state')); }
 function applyState(d) {
+  if (d.notice) { // the server had to stop a request of ours (it ran over the time limit, or the kernel failed): say so
+    const [kind, what] = String(d.notice).split(': '), name = TOOL_JA[what] || what || '';
+    const msg = kind === 'timeout' ? `「${name}」は時間がかかりすぎたため中止しました。ドキュメントは直前の状態です（元に戻す履歴は消えました）`
+      : `「${name}」の途中でカーネルが止まったため、サーバーを立ち上げ直しました。ドキュメントは直前の状態です`;
+    setTimeout(() => { toast(msg, true); log('err', msg); }, 50);
+  }
   S.doc = d.doc; S.version = d.version; if ('public' in d) S.public = d.public; if ('desktop' in d) S.desktop = d.desktop;
   buildScene(d.scene);
   if (!S.framed && S.faces.length) {
@@ -464,6 +470,7 @@ function preview(url, body) {
 
 // Kernel messages are precise but long; show a short Japanese hint first (the full text stays in the console).
 const HINTS = [
+  [/Failed to fetch|NetworkError|Load failed/, 'サーバーから応答がありませんでした。もう一度試してください'],
   [/unknown command/, 'この版にないコマンドです（新しい版で保存したファイルかもしれません）'],
   [/nothing would be left/, '穴がボディより大きく、何も残りません。半径を小さくしてください'],
   [/must be a whole number/, '整数で入力してください'],
@@ -3296,7 +3303,20 @@ function placeCtx() {
   let top = y1 + gap; if (top + h > vr.bottom - margin) top = y0 - gap - h; if (top < vr.top + 56) top = vr.bottom - margin - h;
   bar.classList.add('near'); bar.style.left = (left - vr.left) + 'px'; bar.style.top = (top - vr.top) + 'px'; bar.style.bottom = 'auto';
 }
-const tick = () => { orbit.update(); placeCtx(); drawNavGizmo(); updateViewLabel(); placeRulerLabels(); placeDimLabels(); placeConLabels(); sizeDimSprites(); R.render(scene, cam); };
+// The depth range follows the model and the view: a 5 m model seen whole and a 1 mm detail seen close both stay in range
+// (a fixed far plane hid everything larger than it).
+let clipKey = '';
+function fitClip() {
+  const box = boxOf(Object.keys(S.groups)), r = box.isEmpty() ? 10 : box.getSize(new T.Vector3()).length();
+  const d = cam.position.distanceTo(orbit.target) + (box.isEmpty() ? 0 : box.getCenter(new T.Vector3()).distanceTo(orbit.target));
+  const far = Math.max(2000, (d + r) * 3), near = Math.max(1e-3, Math.min(0.01 * Math.max(d, 1e-3), far * 1e-4));
+  const key = `${cam === persp}|${far.toPrecision(2)}|${near.toPrecision(2)}`;
+  if (key === clipKey) return;
+  clipKey = key;
+  persp.near = near; persp.far = far; persp.updateProjectionMatrix();
+  ortho.near = -far; ortho.far = far; ortho.updateProjectionMatrix();
+}
+const tick = () => { orbit.update(); fitClip(); placeCtx(); drawNavGizmo(); updateViewLabel(); placeRulerLabels(); placeDimLabels(); placeConLabels(); sizeDimSprites(); R.render(scene, cam); };
 R.setAnimationLoop(tick);
 window.nerikone = {S, get cam() { return cam; }, orbit, handles, setMode, setRender, setView, frame, run, tick, registerWebMCP}; // debugging / UI tests
 
