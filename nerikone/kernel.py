@@ -441,6 +441,68 @@ def _scirc(B, p):
     B[p["name"]] = _region(sm.Circle(p["radius"]).translate(p["x"], p["y"], 0).on(_plane(p)), p)
 
 
+@command("sketch.slot", "Slot", "Sketch", "A slot (two half circles joined by straight sides) on a plane; x, y is its centre, `length` "
+         "its overall length (round ends included) along the plane's X turned by `angle` degrees.",
+         [*PLANE, P("x", "float", 0), P("y", "float", 0), P("length", "float", 2, "overall length, ends included", 1e-6),
+          P("width", "float", 0.5, "", 1e-6), P("angle", "float", 0, "degrees from the plane's X", -360, 360)], creates=True)
+def _sslot(B, p):
+    if p["width"] > p["length"] + 1e-12:
+        raise BadParams("a slot's width cannot exceed its length (that would be a circle: use sketch.circle)")
+    sk = sm.Circle(p["width"] / 2) if abs(p["width"] - p["length"]) < 1e-12 else sm.Slot(p["length"], p["width"], rotation=p["angle"])
+    B[p["name"]] = _region(sk.translate(p["x"], p["y"], 0).on(_plane(p)), p)
+
+
+@command("sketch.ngon", "N-gon (regular polygon)", "Sketch", "A regular polygon on a plane; x, y is its centre. `radius` reaches the "
+         "corners, or the middle of the sides with `across_flats` (a hexagon nut measured across flats: radius = flats / 2).",
+         [*PLANE, P("x", "float", 0), P("y", "float", 0), P("radius", "float", 0.5, "", 1e-6), P("sides", "int", 6, "", 3, 200),
+          P("across_flats", "bool", False, "radius to the middle of the sides"), P("angle", "float", 0, "turn in degrees", -360, 360),
+          P("fillet", "float", 0, "round the corners", 0)], creates=True)
+def _sngon(B, p):
+    try:
+        sk = sm.RegularPolygon(p["radius"], int(p["sides"]), inscribed=p["across_flats"], fillet=p["fillet"], rotation=p["angle"])
+    except (ValueError, sm.ModelingError) as e:
+        raise BadParams(f"regular polygon: {e}") from None
+    B[p["name"]] = _region(sk.translate(p["x"], p["y"], 0).on(_plane(p)), p)
+
+
+@command("sketch.ellipse", "Ellipse", "Sketch", "An elliptical region on a plane; x, y is its centre, the radii run along the plane's "
+         "X and Y turned by `angle` degrees.",
+         [*PLANE, P("x", "float", 0), P("y", "float", 0), P("x_radius", "float", 1, "", 1e-6), P("y_radius", "float", 0.5, "", 1e-6),
+          P("angle", "float", 0, "turn in degrees", -360, 360)], creates=True)
+def _sell(B, p):
+    sk = sm.Ellipse(p["x_radius"], p["y_radius"], rotation=p["angle"])
+    B[p["name"]] = _region(sk.translate(p["x"], p["y"], 0).on(_plane(p)), p)
+
+
+@command("sketch.text", "Text", "Sketch", "Lettering on a plane, as regions to push/pull (raised or engraved). x, y is where it "
+         "stands (by `align`), `size` the height of the capitals; a new line with \\n. Font: Lato.",
+         [*PLANE, P("x", "float", 0), P("y", "float", 0), P("text", "str", "Text", "the words"), P("size", "float", 1, "capital height", 1e-6),
+          P("align", "enum", "center", options=["left", "center", "right"]), P("spacing", "float", 0, "extra space between letters"),
+          P("angle", "float", 0, "turn in degrees", -360, 360)], creates=True)
+def _stext(B, p):
+    t = p["text"].replace("\\n", "\n")
+    if not t.strip():
+        raise BadParams("the text is empty")
+    if len(t) > 500:
+        raise BadParams("at most 500 characters")
+    ax = {"left": sm.Align.MIN, "center": sm.Align.CENTER, "right": sm.Align.MAX}[p["align"]]
+    sk, msg = None, ""
+    for font in [None, *scad.cjk_fonts()]:  # Lato first; Japanese (and other CJK) text in a font of the system the server runs on
+        try:
+            sk = sm.Text(t, p["size"], align=(ax, sm.Align.CENTER), spacing=p["spacing"], **({"font": font} if font is not None else {}))
+            break
+        except Exception as e:  # noqa: BLE001 - a missing glyph comes as ValueError here and as a JavaScript error in the browser
+            msg = str(e).strip().splitlines()[-1] if str(e).strip() else type(e).__name__
+            if "glyph" not in msg:
+                raise BadParams(f"text: {msg[:200]}") from None
+    if sk is None:
+        raise BadParams("no font here has a letter for a character in this text (the browser version has Latin letters only; "
+                        "the server also uses the system's Japanese font when it has one)")
+    if p["angle"]:
+        sk = sk.rotate(sm.Axis((0, 0, 0), (0, 0, 1)), p["angle"])
+    B[p["name"]] = _region(sk.translate(p["x"], p["y"], 0).on(_plane(p)), p)
+
+
 @command("sketch.polygon", "Polygon", "Sketch", "A closed polygonal region on a plane (points in plane coordinates).",
          [*PLANE, P("points", "points", [[0, 0], [1, 0], [0.5, 1]], "[x, y] outline"), P("constraints", "constraints", [], "[kind, index..., value?] each: horizontal / vertical / length / radius s, "
             "parallel / perpendicular / equal / angle s t, distance i j, x / y / fix i (s: segment i runs from point i to the next)")], creates=True)
@@ -1235,6 +1297,49 @@ def _turn(part, pivot, a, b):
     else:
         angle = math.degrees(math.atan2(n, dot))
     return part.rotate(sm.Axis(tuple(pivot), (cross[0] / n, cross[1] / n, cross[2] / n)), angle)
+
+
+@command("face.hole", "Hole", "Modify",
+         "Drill a round hole into a flat face at `at`, square to it: through the body (depth 0) or `depth` deep. "
+         "`kind`: simple, counterbore (a wider, flat-bottomed recess of `head_radius` and `head_depth` at the top) or "
+         "countersink (a cone of `head_radius` at the top, `angle` degrees across, for flat-head screws).",
+         [P("body", "body", ""), P("at", "face_ref", None, "the hole's centre, on a flat face"), P("radius", "float", 0.25, "", 1e-6),
+          P("depth", "float", 0, "0: all the way through", 0), P("kind", "enum", "simple", options=["simple", "counterbore", "countersink"]),
+          P("head_radius", "float", 0.45, "counterbore / countersink radius", 1e-6), P("head_depth", "float", 0.25, "counterbore depth", 1e-6),
+          P("angle", "float", 90, "countersink angle in degrees", 30, 150)])
+def _hole(B, p):
+    b = _body(B, p["body"])
+    f = face_at(b, p["at"])
+    if not f.is_planar:
+        raise BadParams("a hole starts on a flat face")
+    n = tuple(f.normal_at())
+    c = tuple(f.closest_point(p["at"])) if hasattr(f, "closest_point") else tuple(p["at"])
+    bb = b.bbox()
+    span = math.dist(tuple(bb.min), tuple(bb.max))
+    depth = p["depth"] or span * 2 + 1
+    r, hr = p["radius"], p["head_radius"]
+    if p["kind"] != "simple" and hr <= r:
+        raise BadParams("the head radius must be larger than the hole's radius")
+    try:
+        if p["kind"] == "counterbore":
+            if p["head_depth"] >= depth:
+                raise BadParams("the counterbore must be shallower than the hole")
+            tool = sm.CounterBoreHole(r, hr, p["head_depth"], depth)
+        elif p["kind"] == "countersink":
+            tool = sm.CounterSinkHole(r, hr, depth, p["angle"])
+        else:
+            tool = sm.Hole(r, depth)
+    except (ValueError, sm.ModelingError) as e:
+        raise BadParams(f"hole: {e}") from None
+    # the tool runs from its origin down -Z: stand it on the face, pointing into the body
+    tool = _turn(tool, (0, 0, 0), (0, 0, -1), (-n[0], -n[1], -n[2])).translate(*c)
+    try:
+        out = b.cut(tool)
+    except sm.ModelingError as e:
+        raise BadParams(f"the hole could not be cut here: {e}") from None
+    if abs(out.volume - b.volume) < 1e-12:
+        raise BadParams("the hole misses the body")
+    B[p["body"]] = out
 
 
 @command("asm.mate", "Mate", "Assemble",

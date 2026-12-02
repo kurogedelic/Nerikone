@@ -236,8 +236,10 @@ def test_text_in_the_kernel_font():
     assert len(load('linear_extrude(1) text("Ag 08 é", 5);').bodies) == 1
 
 
-def test_text_falls_back_to_the_pixel_font_and_refuses_too_much():
-    # a character the kernel's font lacks: the pixel font draws the text (as ?)
+def test_text_falls_back_to_the_pixel_font_and_refuses_too_much(monkeypatch):
+    import scad
+    monkeypatch.setattr(scad, "_CJK_FONTS", [])  # a machine without a Japanese font (like the browser build)
+    # a character no font has: the pixel font draws the text (as ?)
     assert _vols('linear_extrude(2) text("あ", size=7);') == _vols('linear_extrude(2) text("?", size=7, font="pixel");')
     with pytest.raises(K.BadParams):
         load('linear_extrude(1) text("' + "A" * 501 + '", 5);')
@@ -294,3 +296,11 @@ def test_linear_extrude_twist_and_scale():
     # the top turns clockwise seen from above (a positive twist)
     top = _bbox('linear_extrude(height=10, twist=45) square([4, 0.5]);')
     assert top[0][1] < -1
+
+
+def test_text_uses_the_systems_japanese_font_when_there_is_one():
+    import scad
+    if not scad.cjk_fonts():
+        pytest.skip("no Japanese font on this machine")
+    pixel = _vols('linear_extrude(2) text("?", size=7, font="pixel");')
+    assert _vols('linear_extrude(2) text("\u3042\u65e5", size=7);') != pixel

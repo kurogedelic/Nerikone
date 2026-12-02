@@ -44,6 +44,16 @@ near(vols(b'linear_extrude(1) projection() difference() { cube(10); translate([5
 near(vols(b'linear_extrude(height=10, twist=90) square(4, center=true);'), 160)
 near(vols(b'linear_extrude(height=10, scale=0.5) square(4, center=true);'), 16*10*1.75/3)
 near(vols(b'linear_extrude(height=10, scale=[2, 1]) square(4, center=true);'), 240)`,
+  holes_and_shapes: `import math
+d=K.Document(); d.execute('body.box',{'length':20,'width':20,'height':10,'at':[0,0,5]})
+d.execute('face.hole',{'body':'Box1','at':[3,-2,10],'radius':2,'kind':'counterbore','head_radius':4,'head_depth':2})
+v=d.bodies['Box1'].volume; assert abs(v-(4000-math.pi*16*2-math.pi*4*8))<1e-6, v
+for c,p,a in [('sketch.slot',{'length':10,'width':4},24+4*math.pi),('sketch.ngon',{'radius':5,'sides':6},1.5*math.sqrt(3)*25),('sketch.ellipse',{'x_radius':3,'y_radius':2},6*math.pi)]:
+    f=d.execute(c,p); b=d.bodies[f['params']['name']]; assert abs(b.area-a)<1e-6*a, (c,b.area,a)
+f=d.execute('sketch.text',{'text':'Nerikone','size':5}); assert 20<d.bodies[f['params']['name']].area<80
+try:
+    d.execute('sketch.text',{'text':'\u3042'}); raise AssertionError('no refusal')
+except K.BadParams as e: assert 'font' in str(e), e`,
   scad_import: `source=b'difference(){cube([4,4,4],center=true); sphere(r=1);}'
 d=K.Document(); d.execute('file.import',{'blob':K.add_blob(source),'format':'scad','name':'S'})
 assert len(d.bodies)==1 and abs(next(iter(d.bodies.values())).volume-(64-4*math.pi/3))<1e-4

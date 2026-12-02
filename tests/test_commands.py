@@ -20,6 +20,7 @@ COVERED = {
     "body.section", "body.transform", "body.duplicate", "body.delete", "body.material", "dim.add", "hole.fill",
     "asm.mate", "asm.group", "asm.move", "var.set", "nurbs.loft", "nurbs.revolve", "nurbs.surface", "nurbs.sweep", "sketch.rect", "sketch.circle", "sketch.polygon",
     "sketch.line", "sketch.path", "sketch.extrude", "sketch.offset", "region.extrude", "file.import",
+    "face.hole", "sketch.slot", "sketch.ngon", "sketch.ellipse", "sketch.text",
 }
 
 
@@ -368,7 +369,65 @@ def test_region_extrude_adds_a_boss(cube):
     assert info(cube, "Box1")["volume"] == approx(8.5)
 
 
-@pytest.mark.parametrize("cmd", ["sketch.rect", "sketch.circle", "sketch.polygon", "sketch.line", "sketch.path"])
+@pytest.mark.parametrize("cmd", ["sketch.rect", "sketch.circle", "sketch.polygon", "sketch.line", "sketch.path", "sketch.slot", "sketch.ngon", "sketch.ellipse", "sketch.text"])
 def test_sketch_plane_without_direction_is_refused(cmd):
     with pytest.raises(K.BadParams, match="normal"):
         build((cmd, {"normal": [0, 0, 0]}))
+
+
+
+# ---------------------------------------------------------------- holes and more sketch shapes
+
+def _area(d, name):
+    return K.measure(d, "body", {"bodies": [name]})["bodies"][name]["area"]
+
+
+def test_slot_ngon_ellipse():
+    d = build(("sketch.slot", {"length": 10, "width": 4}), ("sketch.ngon", {"radius": 5, "sides": 6}),
+              ("sketch.ngon", {"radius": 5, "sides": 6, "across_flats": True}), ("sketch.ellipse", {"x_radius": 3, "y_radius": 2, "angle": 90}))
+    assert _area(d, "Slot1") == approx(6 * 4 + math.pi * 4, rel=1e-6)
+    assert _area(d, "N-gon1") == approx(1.5 * math.sqrt(3) * 25, rel=1e-6)
+    assert _area(d, "N-gon2") == approx(2 * math.sqrt(3) * 25, rel=1e-6)  # across flats: the flats are 10 apart
+    ell = "Ellipse1"
+    assert _area(d, ell) == approx(6 * math.pi, rel=1e-6)
+    bb = bbox(d, ell)
+    assert bb[1][1] - bb[0][1] == approx(6)  # turned by 90 degrees: the long axis runs along Y
+    with pytest.raises(K.BadParams, match="width"):
+        build(("sketch.slot", {"length": 2, "width": 3}))
+
+
+def test_text_engraved_into_a_face():
+    d = build(("body.box", {"length": 40, "width": 20, "height": 4, "name": "Plate"}))
+    d.execute("sketch.text", {"origin": [0, 0, 2], "normal": [0, 0, 1], "xdir": [1, 0, 0], "on_body": "Plate", "text": "Nerikone", "size": 5, "name": "T"})
+    letters = _area(d, "T")
+    assert 20 < letters < 80
+    bb = bbox(d, "T")
+    assert bb[1][2] == approx(2) and -20 < bb[0][0] < 0 < bb[1][0] < 20  # centred on the plate's top
+    before = info(d, "Plate")["volume"]
+    d.execute("region.extrude", {"body": "T", "amount": -0.5})
+    assert info(d, "Plate")["volume"] == approx(before - letters * 0.5, rel=1e-6)
+    with pytest.raises(K.BadParams, match="empty"):
+        d.execute("sketch.text", {"text": "  "})
+
+
+@pytest.mark.parametrize("kind,params,removed", [
+    ("simple", {}, math.pi * 4 * 10),
+    ("simple", {"depth": 4}, math.pi * 4 * 4),
+    ("counterbore", {"head_radius": 4, "head_depth": 2}, math.pi * 16 * 2 + math.pi * 4 * 8),
+    ("countersink", {"head_radius": 4, "angle": 90}, math.pi * 2 / 3 * (16 + 8 + 4) + math.pi * 4 * 8),
+])
+def test_hole(kind, params, removed):
+    d = build(("body.box", {"length": 20, "width": 20, "height": 10, "at": [0, 0, 5]}))
+    d.execute("face.hole", {"body": "Box1", "at": [3, -2, 10], "radius": 2, "kind": kind, **params})
+    assert info(d, "Box1")["volume"] == approx(4000 - removed, rel=1e-6)
+
+
+def test_hole_on_a_side_face_and_refusals():
+    d = build(("body.box", {"length": 20, "width": 20, "height": 10, "at": [0, 0, 5]}))
+    d.execute("face.hole", {"body": "Box1", "at": [10, 0, 5], "radius": 1})  # through the side, along X
+    assert info(d, "Box1")["volume"] == approx(4000 - math.pi * 20, rel=1e-6)
+    with pytest.raises(K.BadParams, match="head radius"):
+        d.execute("face.hole", {"body": "Box1", "at": [0, 0, 10], "radius": 2, "kind": "counterbore", "head_radius": 1})
+    c = build(("body.cylinder", {"radius": 5, "height": 10}))
+    with pytest.raises(K.BadParams, match="flat"):
+        c.execute("face.hole", {"body": "Cylinder1", "at": [5, 0, 0], "radius": 1})

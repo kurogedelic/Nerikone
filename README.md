@@ -42,6 +42,9 @@ nothing selected: walls, openings and roof follow).
   side of a face to the other splits the face; select that line and press `G` (`Z`) to raise it into a roof ridge. The pointer snaps to
   edge ends, midpoints and edges. Offset (`Alt+O`), mirror, pattern, split, sweep, draft, section view (`Alt+X`),
   work planes, measuring and interference checks (`I`) are in the toolbar.
+- Select a flat face for **Drill a hole** (plain, counterbore or countersink; through or to a depth) and, under More, **Place text**
+  (Lato; the server also uses the system's Japanese font): push/pull the letters to raise or engrave them. The Add menu also has
+  slots, regular polygons and ellipses as sketches.
 - Click a History item (or select a body) to change its dimensions in the inspector; the model rebuilds.
 - The right column stacks three panels: Items (the bodies, `Shift+N`), Info (the inspector, `N`: parameters, size, material and
   measurements of the selection, or the document when nothing is selected) and History (the timeline). Click a title to fold a

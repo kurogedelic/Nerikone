@@ -11,9 +11,11 @@ Several files travel together as a bundle: a first line `//@nerikone-bundle` fol
 """
 import json
 import math
+import os
 import random
 import re
 import time
+import unicodedata
 
 import smlibpy as sm
 
@@ -1049,6 +1051,32 @@ def _inside(pt, lp):
     return c
 
 
+_CJK_FONTS = None
+
+
+def cjk_fonts():
+    """Fonts with Japanese letters that the machine running the kernel has (looked for once; none in the browser)."""
+    global _CJK_FONTS
+    if _CJK_FONTS is None:
+        _CJK_FONTS = []
+        cands = ["/System/Library/Fonts/\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4\u30b7\u30c3\u30af W4.ttc",
+                 "/System/Library/Fonts/\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4\u30b7\u30c3\u30af W3.ttc",
+                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                 "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "C:/Windows/Fonts/YuGothM.ttc", "C:/Windows/Fonts/meiryo.ttc"]
+        load = getattr(getattr(sm, "font", None), "load_font", None)
+        for c in cands:
+            for path in (c, unicodedata.normalize("NFD", c)):
+                try:
+                    if os.path.exists(path):
+                        _CJK_FONTS.append(load(path) if load else path)
+                        break
+                except Exception:  # noqa: BLE001 - an unreadable font is skipped
+                    continue
+            if _CJK_FONTS:
+                break
+    return _CJK_FONTS
+
+
 class G:
     """One shape: dim 3 (a Part / Shell) or 2 (a Sketch in the XY plane); `meta` remembers upright cylinders for hull."""
     __slots__ = ("dim", "shape", "meta")
@@ -1598,12 +1626,15 @@ class Interp:
             ax = {"left": sm.Align.MIN, "center": sm.Align.CENTER, "right": sm.Align.MAX}[halign]
             ay = {"baseline": sm.Align.MIN, "bottom": sm.Align.MIN, "top": sm.Align.MAX, "center": sm.Align.CENTER}[valign]
             cap = size * 0.955
-            try:
-                sk = sm.Text(line, cap, align=(ax, ay), spacing=(spacing - 1) * 0.8 * size)
-            except Exception as e:  # noqa: BLE001 - the browser build reports a missing glyph as a JavaScript error
-                if "glyph" not in str(e):
-                    raise ScadError(f"text: {str(e).strip().splitlines()[-1][:200]}") from None
-                sk = None  # a character the font does not have: the pixel font draws the text
+            sk = None
+            for f in [None, *cjk_fonts()]:  # Lato, then the system's Japanese font (server only)
+                try:
+                    sk = sm.Text(line, cap, align=(ax, ay), spacing=(spacing - 1) * 0.8 * size, **({"font": f} if f is not None else {}))
+                    break
+                except Exception as e:  # noqa: BLE001 - the browser build reports a missing glyph as a JavaScript error
+                    if "glyph" not in str(e):
+                        raise ScadError(f"text: {str(e).strip().splitlines()[-1][:200]}") from None
+            # still none: a character no font here has; the pixel font draws the text
             if sk is not None:
                 if valign == "bottom":
                     sk = sk.translate(0, -list(sk.bbox().min)[1], 0)
