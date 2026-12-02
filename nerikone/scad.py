@@ -1468,7 +1468,15 @@ class Interp:
                         key = None
                     if key is not None and key in self.reuse:
                         self.reuse_hits += 1
-                        return list(self.reuse[key])
+                        out = self.reuse[key]
+                        # reused shapes still count against the limits, as if built again (a module that calls
+                        # itself twice would otherwise double its output at every level without any work)
+                        self.solids += len(out)
+                        if self.solids > MAX_SOLIDS:
+                            raise ScadError("too many solids")
+                        self.tick(len(out))
+                        self.check_time()
+                        return list(out)
                 self.bind(inner, params, vals, name)
                 inner.children = ([] if child[0] == "empty" else (child[1] if child[0] == "block" else [child]), sc)
                 inner.vars["$children"] = float(len(inner.children[0]))
