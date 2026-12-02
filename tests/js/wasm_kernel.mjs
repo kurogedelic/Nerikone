@@ -22,11 +22,28 @@ const checks = {
   scad_2d: `src=b'module p(w,h,r){hull(){translate([r,r])circle(r=r);translate([w-r,r])circle(r=r);translate([r,h-r])circle(r=r);translate([w-r,h-r])circle(r=r);}} linear_extrude(height=1) difference(){p(30,10,2);translate([10,5])polygon([[-2,-1],[2,-1],[3,1],[-1,1]]);}'
 d=K.Document(); d.execute('file.import',{'blob':K.add_blob(src),'format':'scad','name':'S'})
 assert len(d.bodies)==1 and 285<next(iter(d.bodies.values())).volume<300`,
-  scad_text: `src=b'linear_extrude(2) text("H", size=7);'
-d=K.Document(); d.execute('file.import',{'blob':K.add_blob(src),'format':'scad','name':'S'})
-v=next(iter(d.bodies.values())).volume; assert abs(v-34)<1e-6, v
-src=b'linear_extrude(1) text("ABCXYZ 0189 %&@", 7);'
-d=K.Document(); d.execute('file.import',{'blob':K.add_blob(src),'format':'scad','name':'S'}); assert len(d.bodies)>=1`,
+  scad_text: `def vols(src):
+    d=K.Document(); d.execute('file.import',{'blob':K.add_blob(src),'format':'scad','name':'S'})
+    return [b.volume for b in d.bodies.values()]
+v=vols(b'linear_extrude(2) text("H", size=7, font="pixel");'); assert abs(v[0]-34)<1e-6, v
+v=vols(b'linear_extrude(1) text("Hg 08", 10, halign="center");'); assert len(v)==1 and v[0]>10, v
+v=vols('linear_extrude(2) text("\u3042", size=7);'.encode()); assert len(v)>=1, v`,
+  scad_more: `import math
+def vols(src):
+    d=K.Document(); d.execute('file.import',{'blob':K.add_blob(src),'format':'scad','name':'S'})
+    return sorted(b.volume for b in d.bodies.values())
+def near(v, x, rel=1e-4): assert len(v)==1 and abs(v[0]-x) <= rel*abs(x), (v, x)
+near(vols(b'f = function(x) x * 2; cube([f(1), 2, 2]);'), 8)
+near(vols(b'r = rands(2, 2, 1); cube(r[0] + len(chr(65)) - 1);'), 8)
+near(vols(b'resize([10, 20, 30]) cube(1);'), 6000)
+near(vols(b'minkowski() { cube(10, center=true); sphere(1); }'), 1000 + 600 + 30*math.pi + 4/3*math.pi)
+near(vols(b'minkowski() { cube([10, 10, 1]); cylinder(r=2, h=1); }'), 2*(100 + 80 + 4*math.pi))
+near(vols(b'minkowski() { cube(2); cube(1); }'), 27)
+near(vols(b'linear_extrude(1) projection(cut=true) translate([0,0,-1]) cylinder(r=2, h=3);'), 4*math.pi)
+near(vols(b'linear_extrude(1) projection() difference() { cube(10); translate([5,5,5]) cylinder(r=2, h=20); }'), 100)
+near(vols(b'linear_extrude(height=10, twist=90) square(4, center=true);'), 160)
+near(vols(b'linear_extrude(height=10, scale=0.5) square(4, center=true);'), 16*10*1.75/3)
+near(vols(b'linear_extrude(height=10, scale=[2, 1]) square(4, center=true);'), 240)`,
   scad_import: `source=b'difference(){cube([4,4,4],center=true); sphere(r=1);}'
 d=K.Document(); d.execute('file.import',{'blob':K.add_blob(source),'format':'scad','name':'S'})
 assert len(d.bodies)==1 and abs(next(iter(d.bodies.values())).volume-(64-4*math.pi/3))<1e-4

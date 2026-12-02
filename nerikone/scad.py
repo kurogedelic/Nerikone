@@ -11,6 +11,7 @@ Several files travel together as a bundle: a first line `//@nerikone-bundle` fol
 """
 import json
 import math
+import random
 import re
 import time
 
@@ -163,9 +164,7 @@ class Parser:
         e = self.primary()
         while True:
             if self.is_op("("):
-                if e[0] != "var":
-                    raise ScadError("only named functions can be called")
-                e = ("call", e[1], self.call_args())
+                e = ("call", e[1], self.call_args()) if e[0] == "var" else ("callv", e, self.call_args())
             elif self.is_op("["):
                 self.next()
                 idx = self.expr()
@@ -209,6 +208,9 @@ class Parser:
             if t[1] == "let" and self.is_op("("):
                 binds = self.assigns()
                 return ("let", binds, self.expr())
+            if t[1] == "function" and self.is_op("("):  # a function literal: function (x) x * 2
+                params = self.params()
+                return ("fnlit", params, self.expr())
             return ("var", t[1])
         if t == ("op", "("):
             e = self.expr()
@@ -388,6 +390,14 @@ class Range:
     pass
 
 
+class FnVal:
+    """A function literal's value: parameters, body and the scope it was made in."""
+    __slots__ = ("params", "body", "scope")
+
+    def __init__(self, params, body, scope):
+        self.params, self.body, self.scope = params, body, scope
+
+
 def is_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) or isinstance(v, bool)
 
@@ -559,6 +569,27 @@ def _search(needle, haystack, *rest):
     return find(needle)
 
 
+def _rands(lo, hi, n, seed=None):
+    """Random numbers. Without a seed the same seed is used every time: the import has to rebuild the same shape."""
+    if not (is_num(lo) and is_num(hi) and is_num(n)) or (seed is not None and not is_num(seed)):
+        return None
+    n = int(n)
+    if n < 0 or n > MAX_LIST:
+        raise ScadError("rands: count out of range")
+    r = random.Random(float(seed) if seed is not None else 0.0)
+    return [r.uniform(float(lo), float(hi)) for _ in range(n)]
+
+
+def _chr(*a):
+    out = []
+    for x in a:
+        for v in (x if isinstance(x, list) else [x]):
+            if not is_num(v) or not 0 < v < 0x110000:
+                return None
+            out.append(chr(int(v)))
+    return _bounded_str("".join(out))
+
+
 def _lookup(key, table):
     if not (isinstance(table, list) and table and is_num(key)):
         return None
@@ -584,6 +615,7 @@ FUNCS = {
     "str": lambda *a: _bounded_str("".join(x if isinstance(x, str) else _fmt(x) for x in a)),
     "is_num": lambda x: is_num(x) and not isinstance(x, bool), "is_list": lambda x: isinstance(x, list),
     "is_string": lambda x: isinstance(x, str), "is_bool": lambda x: isinstance(x, bool), "is_undef": lambda x: x is None,
+    "rands": lambda *a: _rands(*a), "chr": lambda *a: _chr(*a), "ord": lambda c: float(ord(c)) if isinstance(c, str) and len(c) == 1 else None,
 }
 
 
@@ -816,6 +848,207 @@ def _glyph_loops(ch):
     return _GLYPH_LOOPS[ch]
 
 
+def _is_circle(sk):
+    """(radius, centre) when a sketch is one whole circle, else None."""
+    try:
+        edges = list(sk.edges())
+        if len(edges) != 1 or edges[0].geom_type != "circle":
+            return None
+        bb = sk.bbox()
+        lo, hi = list(bb.min), list(bb.max)
+        return ((hi[0] - lo[0]) / 2, ((hi[0] + lo[0]) / 2, (hi[1] + lo[1]) / 2))
+    except Exception:
+        return None
+
+
+def _corners(g):
+    pts = []
+    for v in g.shape.vertices():
+        p = tuple(float(c) for c in (list(v.center()) if hasattr(v, "center") else list(v)))
+        if p not in pts:
+            pts.append(p)
+    return pts
+
+
+def _mesh_points(g):
+    m = _guard(lambda: g.shape.mesh(), "minkowski")
+    pts = sorted({tuple(round(float(c), 9) for c in v) for v in m.vertices.tolist()})
+    return pts
+
+
+def _prism(part):
+    """(footprint sketch, z0, z1) when a part is a straight-sided prism standing on the XY plane, else None."""
+    try:
+        if any(f.geom_type != "plane" for f in part.faces()):
+            return None
+        bb = part.bbox()
+        z0, z1 = list(bb.min)[2], list(bb.max)[2]
+        h = z1 - z0
+        if h < 1e-9:
+            return None
+        cuts = [part.section(sm.Plane((0, 0, z0 + h * t), (1, 0, 0), (0, 0, 1))) for t in (1e-4, 0.5, 1 - 1e-4)]
+        areas = [abs(c.area) for c in cuts]
+        if max(areas) - min(areas) > 1e-7 * max(areas) or abs(areas[1] * h - part.volume) > 1e-7 * part.volume:
+            return None
+        return cuts[1].translate(0, 0, -(z0 + h * 0.5)), z0, z1
+    except (sm.ModelingError, ValueError, TypeError, ArithmeticError, AttributeError):
+        return None
+
+
+def _is_convex(g, exact=False):
+    """Whether a shape is convex. `exact`: also with flat faces only (so its corners stand for it in a hull); otherwise
+    a curved shape counts when its tessellation is convex."""
+    try:
+        curved = any(f.geom_type != "plane" for f in g.shape.faces()) if g.dim == 3 else any(e.geom_type != "line" for e in g.shape.edges())
+        if curved:
+            if exact or g.dim == 2:
+                return False
+            pts = _mesh_points(g)
+            verts, tris = hull3d(pts)
+            vol = 0.0
+            for a_, b_, c_ in tris:
+                p, q, r = verts[a_], verts[b_], verts[c_]
+                vol += (p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0])) / 6
+            return abs(abs(vol) - g.shape.volume) <= 0.03 * abs(vol)
+        pts = _corners(g)
+        if g.dim == 2:
+            area = abs(g.shape.area)
+            hx = _hull2d([(x, y) for x, y, _ in pts])
+            harea = abs(sum(hx[i][0] * hx[i - 1][1] - hx[i - 1][0] * hx[i][1] for i in range(len(hx)))) / 2
+            return abs(area - harea) <= 1e-6 * max(harea, 1e-12)
+        verts, tris = hull3d(pts)
+        vol = 0.0
+        for a_, b_, c_ in tris:
+            p, q, r = verts[a_], verts[b_], verts[c_]
+            vol += (p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0])) / 6
+        return abs(abs(vol) - g.shape.volume) <= 1e-6 * max(abs(vol), 1e-12)
+    except (sm.ModelingError, ValueError, TypeError, ArithmeticError, ScadError):
+        return False
+
+
+def _hull2d(pts):
+    pts = sorted(set(pts))
+    if len(pts) < 3:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _shadow(part):
+    """The shape's shadow on the XY plane, as sketches: from its tessellation (curved outlines become short lines).
+    Each connected patch of upward-facing triangles throws a shadow without overlapping itself; the patches are then
+    joined."""
+    m = _guard(lambda: part.mesh(), "projection")
+    V = [tuple(float(c) for c in v) for v in m.vertices.tolist()]
+    T = [tuple(int(i) for i in t) for t in m.triangles.tolist()]
+    up = []
+    for t in T:
+        a, b, c = (V[i] for i in t)
+        nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if nz > 1e-14:
+            up.append(t)
+    if not up:
+        raise ScadError("projection: the shape throws no shadow")
+    # vertices at the same place in x and y (a tessellation repeats them along seams) are one
+    key = {i: (round(v[0], 9), round(v[1], 9), round(v[2], 9)) for i, v in enumerate(V)}
+    parent = list(range(len(up)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    owner = {}
+    for n, t in enumerate(up):
+        for i in range(3):
+            e = frozenset((key[t[i]], key[t[(i + 1) % 3]]))
+            if e in owner:
+                parent[find(n)] = find(owner[e])
+            else:
+                owner[e] = n
+    patches = {}
+    for n, t in enumerate(up):
+        patches.setdefault(find(n), []).append(t)
+    shapes = []
+    for tris in patches.values():
+        count = {}
+        for t in tris:
+            for i in range(3):
+                a, b = key[t[i]], key[t[(i + 1) % 3]]
+                if (b, a) in count:
+                    count[(b, a)] -= 1
+                    if not count[(b, a)]:
+                        del count[(b, a)]
+                else:
+                    count[(a, b)] = count.get((a, b), 0) + 1
+        nxt = {}
+        for a, b in count:
+            nxt.setdefault(a, []).append(b)
+        loops = []
+        while nxt:
+            a = next(iter(nxt))
+            loop = [a]
+            while True:
+                b = nxt[a].pop()
+                if not nxt[a]:
+                    del nxt[a]
+                if b == loop[0]:
+                    break
+                loop.append(b)
+                a = b
+                if a not in nxt:
+                    break
+            pts = []
+            for q in loop:
+                p = (q[0], q[1])
+                if not pts or p != pts[-1]:
+                    pts.append(p)
+            if len(pts) >= 3:
+                loops.append(pts)
+        outers = [lp for lp in loops if _area2(lp) > 1e-12]
+        holes = [lp for lp in loops if _area2(lp) < -1e-12]
+        for o in outers:
+            sk = _guard(lambda: sm.Polygon(*o), "projection")
+            for h in holes:
+                if _inside(h[0], o):
+                    try:
+                        sk = sk.cut(sm.Polygon(*h))
+                    except (sm.ModelingError, ValueError, TypeError, ArithmeticError):
+                        pass
+            shapes.append(sk)
+    acc, apart = shapes[0], []
+    for sk in shapes[1:]:
+        try:
+            acc = acc.fuse(sk)
+        except (sm.ModelingError, ValueError, TypeError, ArithmeticError):
+            apart.append(sk)
+    return [acc] + apart
+
+
+def _area2(lp):
+    return sum(lp[i - 1][0] * lp[i][1] - lp[i][0] * lp[i - 1][1] for i in range(len(lp))) / 2
+
+
+def _inside(pt, lp):
+    c = False
+    for i in range(len(lp)):
+        (x1, y1), (x2, y2) = lp[i - 1], lp[i]
+        if (y1 > pt[1]) != (y2 > pt[1]) and pt[0] < (x2 - x1) * (pt[1] - y1) / (y2 - y1) + x1:
+            c = not c
+    return c
+
+
 class G:
     """One shape: dim 3 (a Part / Shell) or 2 (a Sketch in the XY plane); `meta` remembers upright cylinders for hull."""
     __slots__ = ("dim", "shape", "meta")
@@ -936,6 +1169,13 @@ class Interp:
             return self.ev(e[2], inner)
         if k == "call":
             return self.call(e[1], e[2], sc)
+        if k == "fnlit":
+            return FnVal(e[1], e[2], sc)
+        if k == "callv":
+            f = self.ev(e[1], sc)
+            if not isinstance(f, FnVal):
+                raise ScadError("only functions can be called")
+            return self.call_fn(f.params, f.body, f.scope, [(n, self.ev(a, sc)) for n, a in e[2]], "function")
         raise ScadError("unsupported expression")
 
     def expand_range(self, a, s, b):
@@ -997,16 +1237,12 @@ class Interp:
         d = sc.find_def("f", name)
         vals = [(n, self.ev(a, sc)) for n, a in args]
         if d is not None:
-            params, body, closure = d
-            self.depth += 1
-            try:
-                if self.depth > MAX_DEPTH:
-                    raise ScadError("function nesting too deep")
-                inner = Scope(closure)
-                self.bind(inner, params, vals, name)
-                return self.ev(body, inner)
-            finally:
-                self.depth -= 1
+            return self.call_fn(*d, vals, name)
+        v = sc.get(name)
+        if isinstance(v, FnVal):  # a variable holding a function literal
+            return self.call_fn(v.params, v.body, v.scope, vals, name)
+        if name == "is_function":
+            return len(vals) == 1 and isinstance(vals[0][1], FnVal)
         f = FUNCS.get(name)
         if f is None:
             raise ScadError(f"unknown function {name}")
@@ -1016,6 +1252,17 @@ class Interp:
             return f(*[v for _, v in vals])
         except TypeError:
             raise ScadError(f"{name}: wrong arguments") from None
+
+    def call_fn(self, params, body, closure, vals, name):
+        self.depth += 1
+        try:
+            if self.depth > MAX_DEPTH:
+                raise ScadError("function nesting too deep")
+            inner = Scope(closure)
+            self.bind(inner, params, vals, name)
+            return self.ev(body, inner)
+        finally:
+            self.depth -= 1
 
     def bind(self, scope, params, vals, what):
         names = [p for p, _ in params]
@@ -1243,8 +1490,16 @@ class Interp:
         if name == "rotate_extrude":
             a = arg(["angle", "convexity"])
             return self.rotate_extrude(flat, a, num)
-        if name in ("minkowski", "import", "surface", "projection", "resize", "intersection_for", "render"):
-            raise ScadError(f"{name} is not supported yet")
+        if name == "resize":
+            a = arg(["newsize", "auto", "convexity"])
+            return self.resize(flat, a, num, vec)
+        if name == "minkowski":
+            return self.minkowski(groups)
+        if name == "projection":
+            a = arg(["cut", "convexity"])
+            return self.projection(flat, bool(a.get("cut", False)))
+        if name in ("import", "surface"):
+            raise ScadError(f"{name} reads other files, which an import cannot do (paste the shape in, or import the file itself)")
         raise ScadError(f"unknown module {name}")
 
     def primitive(self, name, arg, num, vec):
@@ -1263,7 +1518,7 @@ class Interp:
         if name == "sphere":
             a = arg(["r", "d"])
             r = num(a["r"], "r", True) if "r" in a else (num(a["d"], "d", True) / 2 if "d" in a else 1.0)
-            return [G(3, _guard(lambda: sm.Sphere(r), "sphere"))]
+            return [G(3, _guard(lambda: sm.Sphere(r), "sphere"), ("sph", r, 0.0, 0.0, 0.0))]
         if name == "cylinder":
             a = arg(["h", "r1", "r2", "center", "r", "d", "d1", "d2"])
             h = num(a.get("h", 1), "h", True)
@@ -1326,8 +1581,37 @@ class Interp:
             raise ScadError("text: at most 500 characters")
         size = num(a.get("size", 10), "size", True)
         spacing = num(a.get("spacing", 1), "spacing", True)
-        if a.get("direction", "ltr") not in ("ltr", "rtl", "ttb", "btt"):
+        direction = a.get("direction", "ltr")
+        if direction not in ("ltr", "rtl", "ttb", "btt"):
             raise ScadError("text: unknown direction")
+        halign, valign = a.get("halign", "left"), a.get("valign", "baseline")
+        if halign not in ("left", "center", "right") or valign not in ("baseline", "bottom", "top", "center"):
+            raise ScadError("text: unknown halign / valign")
+        if not t.strip():
+            return []
+        font = a.get("font")
+        if not (isinstance(font, str) and "pixel" in font.lower()):
+            # the kernel's own font (Lato), with exact outlines; capitals about as tall as the language's default font draws them
+            line = t[::-1] if direction == "rtl" else t
+            if direction in ("ttb", "btt"):
+                line = "\n".join(t if direction == "ttb" else t[::-1])
+            ax = {"left": sm.Align.MIN, "center": sm.Align.CENTER, "right": sm.Align.MAX}[halign]
+            ay = {"baseline": sm.Align.MIN, "bottom": sm.Align.MIN, "top": sm.Align.MAX, "center": sm.Align.CENTER}[valign]
+            cap = size * 0.955
+            try:
+                sk = sm.Text(line, cap, align=(ax, ay), spacing=(spacing - 1) * 0.8 * size)
+            except Exception as e:  # noqa: BLE001 - the browser build reports a missing glyph as a JavaScript error
+                if "glyph" not in str(e):
+                    raise ScadError(f"text: {str(e).strip().splitlines()[-1][:200]}") from None
+                sk = None  # a character the font does not have: the pixel font draws the text
+            if sk is not None:
+                if valign == "bottom":
+                    sk = sk.translate(0, -list(sk.bbox().min)[1], 0)
+                return [G(2, sk)]
+        return self.text_pixel(t, size, spacing, halign, valign)
+
+    def text_pixel(self, t, size, spacing, halign, valign):
+        a = {"halign": halign, "valign": valign}
         cell = size / 7.0
         width = (6 * spacing * (len(t) - 1) + 5) * cell if t else 0.0
         ox = {"left": 0.0, "center": -width / 2, "right": -width}.get(a.get("halign", "left"))
@@ -1375,7 +1659,10 @@ class Interp:
         meta = g.meta
         if meta and kind and kind[0] == "t":
             v = kind[1]
-            meta = ("cyl", meta[1], meta[2] + v[0], meta[3] + v[1], meta[4] + v[2], meta[5] + v[2])
+            if meta[0] == "sph":
+                meta = ("sph", meta[1], meta[2] + v[0], meta[3] + v[1], meta[4] + v[2])
+            else:
+                meta = ("cyl", meta[1], meta[2] + v[0], meta[3] + v[1], meta[4] + v[2], meta[5] + v[2])
         else:
             meta = None
         return G(g.dim, sh, meta)
@@ -1537,14 +1824,137 @@ class Interp:
         if any(g.dim != 2 for g in flat):
             raise ScadError("linear_extrude: needs 2D shapes")
         h = num(a.get("height", 1), "height", True)
-        if a.get("twist", 0) not in (0, 0.0, None) or a.get("scale", 1) not in (1, 1.0, None):
-            raise ScadError("linear_extrude: twist and scale are not supported yet")
+        twist = num(a.get("twist", 0) if a.get("twist") is not None else 0, "twist")
+        sc_ = a.get("scale", 1)
+        if sc_ is None:
+            sc_ = 1
+        if isinstance(sc_, list):
+            if len(sc_) != 2:
+                raise ScadError("linear_extrude: scale must be a number or [x, y]")
+            sx, sy = num(sc_[0], "scale"), num(sc_[1], "scale")
+            sc_ = sx if abs(sx - sy) <= 1e-12 else (sx, sy)
         sk = self.boolean("union", [flat])[0].shape
         self.count_solid()
-        part = _guard(lambda: sm.extrude(sk, h), "linear_extrude")
+        if isinstance(sc_, tuple):  # different in x and y: a ruled loft to the stretched outline
+            if min(sc_) <= 1e-9:
+                raise ScadError("linear_extrude: a scale that differs in x and y must be positive in both")
+            top = _guard(lambda: sk.scale((sc_[0], sc_[1], 1.0)).translate(0, 0, h), "linear_extrude scale")
+            part = _guard(lambda: sm.loft([sk, top], ruled=True), "linear_extrude scale")
+            sc_ = 1.0
+        else:
+            sc_ = num(sc_, "scale")
+            if sc_ < 0:
+                raise ScadError("linear_extrude: scale cannot be negative")
+            part = _guard(lambda: sm.extrude(sk, h), "linear_extrude")
+        if abs(sc_ - 1) > 1e-12:
+            if sc_ < 1e-6:  # to a point: a cone-like tip; a tiny top face stands in for it
+                sc_ = 1e-6
+            part = _guard(lambda: part.taper(sc_, start=0.0, end=h), "linear_extrude scale")
+        if abs(twist) > 3600:
+            raise ScadError("linear_extrude: twist is limited to 3600 degrees")
+        if abs(twist) > 1e-12:  # the language turns the top clockwise seen from above
+            part = _guard(lambda: part.twist(-twist, start=0.0, end=h), "linear_extrude twist")
         if a.get("center", False):
             part = part.translate(0, 0, -h / 2)
         return [G(3, part)]
+
+    def resize(self, flat, a, num, vec):
+        if not flat:
+            return []
+        dims = {g.dim for g in flat}
+        if len(dims) > 1:
+            raise ScadError("resize: cannot mix 2D and 3D shapes")
+        new = a.get("newsize")
+        new = [num(x, "newsize") for x in vec(new, (2, 3), "newsize")]
+        auto = a.get("auto", False)
+        auto = [bool(x) for x in auto] + [False] * (3 - len(auto)) if isinstance(auto, list) else [bool(auto)] * 3
+        lo, hi = [math.inf] * 3, [-math.inf] * 3
+        for g in flat:
+            bb = _guard(lambda: g.shape.bbox(), "resize")
+            for i, (l, h) in enumerate(zip(list(bb.min), list(bb.max))):
+                lo[i], hi[i] = min(lo[i], l), max(hi[i], h)
+        size = [h - l for l, h in zip(lo, hi)]
+        n = 2 if dims == {2} else 3
+        f = [new[i] / size[i] if new[i] > 0 and size[i] > 1e-12 else None for i in range(n)]
+        given = [x for x in f if x is not None]
+        if not given:
+            return flat
+        for i in range(n):
+            if f[i] is None:
+                f[i] = max(given) if auto[i] else 1.0
+        if n == 2:
+            f.append(1.0)
+        return [self.scale(g, f) for g in flat]
+
+    def minkowski(self, groups):
+        flat = [g for grp in groups for g in grp]
+        if not flat:
+            return []
+        if len({g.dim for g in flat}) > 1:
+            raise ScadError("minkowski: cannot mix 2D and 3D shapes")
+        shapes = [self.boolean("union", [grp])[0] for grp in groups if grp]
+        acc = shapes[0]
+        for other in shapes[1:]:
+            acc = self.minkowski2(acc, other)
+        return [acc]
+
+    def minkowski2(self, a, b):
+        # a ball (or a disc) rolled around a shape is an exact rounded offset, whatever the shape
+        for x, y in ((a, b), (b, a)):
+            if x.dim == 3 and x.meta and x.meta[0] == "sph":
+                r, c = x.meta[1], x.meta[2:5]
+                part = _guard(lambda: y.shape.offset(r, corners="round"), "minkowski")
+                return G(3, part.translate(*c) if any(c) else part)
+            if x.dim == 2 and _is_circle(x.shape):
+                r, c = _is_circle(x.shape)
+                sk = _guard(lambda: y.shape.offset(r, corners="round"), "minkowski")
+                return G(2, sk.translate(c[0], c[1], 0) if any(c) else sk)
+        # an upright cylinder around a straight-sided prism: the prism's footprint grown round, extruded
+        for x, y in ((a, b), (b, a)):
+            if x.dim == 3 and x.meta and x.meta[0] == "cyl" and y.dim == 3:
+                foot = _prism(y.shape)
+                if foot is not None:
+                    sk, z0, z1 = foot
+                    r, cx, cy, c0, c1 = x.meta[1:6]
+                    grown = _guard(lambda: sk.offset(r, corners="round"), "minkowski")
+                    part = _guard(lambda: sm.extrude(grown, (z1 - z0) + (c1 - c0)), "minkowski")
+                    return G(3, part.translate(cx, cy, z0 + c0))
+        # otherwise both must be convex: the hull of one shape placed at every corner of the other
+        for x in (a, b):
+            if not _is_convex(x):
+                raise ScadError("minkowski: besides a sphere or a circle, only convex shapes can be combined")
+        flat_a = _is_convex(a, exact=True)
+        base, tool = (a, b) if flat_a or not _is_convex(b, exact=True) else (b, a)
+        if not _is_convex(base, exact=True):
+            base_pts = _mesh_points(base)
+        else:
+            base_pts = _corners(base)
+        copies = [self.move(tool, lambda sh, v=v: sh.translate(*v), ("t", list(v))) for v in base_pts]
+        if len(copies) > 400:
+            raise ScadError("minkowski: too many corners")
+        return self.hull(copies)[0]
+
+    def projection(self, flat, cut):
+        if not flat:
+            return []
+        if any(g.dim != 3 for g in flat):
+            raise ScadError("projection: needs 3D shapes")
+        out = []
+        for g in flat:
+            if cut:
+                bb = _guard(lambda: g.shape.bbox(), "projection")
+                if list(bb.min)[2] > 1e-9 or list(bb.max)[2] < -1e-9:
+                    continue
+                try:
+                    sk = g.shape.section(sm.Plane((0, 0, 0), (1, 0, 0), (0, 0, 1)))
+                except (sm.ModelingError, ValueError, TypeError, ArithmeticError):
+                    continue  # the plane only touches it
+                out.append(G(2, sk))
+            else:
+                out.extend(G(2, sk) for sk in _shadow(g.shape))
+        if not out:
+            raise ScadError("projection: nothing is left (cut=true: does the shape cross z = 0?)")
+        return out
 
     def rotate_extrude(self, flat, a, num):
         if not flat:

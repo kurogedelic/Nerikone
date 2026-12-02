@@ -81,11 +81,15 @@ the document's units (`.scad` coordinates have no declared units). A failed impo
 
 Supported: numbers, booleans, strings, vectors, ranges, list comprehensions (`for`, `if`, `let`, `each`), the usual operators,
 `function` and `module` (default and named arguments, `children()`), `for` / `if` / `let`, `include` / `use`, math functions
-(`sin cos tan asin acos atan atan2 sqrt abs min max floor ceil round pow exp ln log sign len concat str norm cross search lookup`),
-`cube sphere cylinder` (frustums too) `polyhedron`, `text` (a small built-in 5 x 7 pixel font: capitals, digits and punctuation, lower case draws as capitals, `font` is ignored; `size` `halign` `valign` `spacing`), `circle square polygon` (with holes), `translate rotate scale mirror multmatrix color`
+(`sin cos tan asin acos atan atan2 sqrt abs min max floor ceil round pow exp ln log sign len concat str chr ord norm cross search lookup rands`),
+function literals (`function (x) x * 2`, passed around and called),
+`cube sphere cylinder` (frustums too) `polyhedron`, `text` (in the kernel's own font, Lato, with exact outlines; `size` `halign` `valign` `spacing` `direction`; the `font` name is not looked up,
+except that a name containing "pixel" picks a small built-in pixel font, which also draws text the kernel's font has no letters for), `circle square polygon` (with holes), `translate rotate scale resize mirror multmatrix color`
 (rotations and moves for `multmatrix`), `union difference intersection`, `hull` (2D; 3D by the convex hull of the tessellated shapes,
-exact arcs for upright cylinders of one height), `offset`, `linear_extrude` (height, center), `rotate_extrude`.
+exact arcs for upright cylinders of one height), `minkowski` (with a sphere or a circle: an exact rounded offset of any shape;
+an upright cylinder around a straight-sided prism: exact; other convex shapes: the hull of their corners), `projection`
+(`cut = true`: the exact section at z = 0; otherwise the shadow, from the tessellation, so curved outlines become short lines), `offset`, `linear_extrude` (height, center, twist, scale: one number exactly, `[x, y]` by a ruled loft), `rotate_extrude`.
 
-Not supported yet: `minkowski`, `projection`, `resize`, `import`, `surface`, twisted or scaled `linear_extrude`, random
-numbers, and function literals. Limits: 100 KB per file, 50 files, a step budget and 120 seconds per import. Curved shapes are
+Not supported: `import` and `surface` (they read other files). `rands` without a seed uses a fixed one, so an import always
+rebuilds the same shape. Limits: 100 KB per file, 50 files, a step budget and 120 seconds per import. Curved shapes are
 built as exact curved faces rather than the coarse polygons the language's own previews use, so volumes can differ by about 1 %.

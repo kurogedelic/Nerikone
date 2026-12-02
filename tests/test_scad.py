@@ -1,4 +1,6 @@
 """SCAD import is an exact B-rep feature and survives document serialization."""
+import math
+
 import pytest
 import kernel as K
 
@@ -25,7 +27,7 @@ def test_boolean():
     assert K.inspect_body(next(iter(doc.bodies.values())))["volume"] == pytest.approx(56)
 
 
-@pytest.mark.parametrize('source', ['import("secret.stl");', 'minkowski(){cube(1);sphere(1);}', 'cube(1); nonsense();', 'cube(1); cube(1) garbage;', 'cube(10^1000000);'])
+@pytest.mark.parametrize('source', ['import("secret.stl");', 'surface("x.dat");', 'minkowski(){difference(){cube(4);cube(2);} cube(1);}', 'cube(1); nonsense();', 'cube(1); cube(1) garbage;', 'cube(10^1000000);'])
 def test_reject_unsupported(source):
     with pytest.raises(K.BadParams): load(source)
 
@@ -157,7 +159,9 @@ def test_math_and_strings():
 
 
 @pytest.mark.parametrize("source,why", [
-    ("minkowski() { cube(1); sphere(1); }", "not supported"),
+    ('import("part.stl");', "other files"),
+    ("linear_extrude(height=1, twist=1e9) square(1);", "3600"),
+    ("f = function(x) f(x); cube(f(1));", "too deep"),
     ('text("x", spacing=0); ', "positive"),
     ('linear_extrude(1) text("x", halign="middle");', "halign"),
     ('linear_extrude(1) text(str("a", 1), 5, direction="up");', "direction"),
@@ -201,24 +205,92 @@ def _vols(source):
     return sorted(round(K.inspect_body(b)["volume"], 4) for b in load(source).bodies.values())
 
 
-def test_text_letters_have_the_size_of_the_pixel_grid():
+def _bbox(source):
+    bb = K.inspect_body(next(iter(load(source).bodies.values())))["bbox"]
+    return [[round(x, 4) for x in c] for c in bb]
+
+
+def test_pixel_font_letters_have_the_size_of_the_grid():
     # an H of size 7 is 17 squares of 1 x 1 (two stems of 7 and a bar of 3); extruded by 2
-    assert _vols('linear_extrude(2) text("H", size=7);') == [34.0]
-    # a lower-case letter draws as the capital; a space only moves on
-    assert _vols('linear_extrude(2) text("h", size=7);') == [34.0]
-    assert _vols('linear_extrude(2) text(" H", size=7);') == [34.0]
-
-
-def test_text_alignment_and_every_letter():
-    doc = load('linear_extrude(1) text("AB", size=7, halign="center", valign="center");')
-    bb = K.inspect_body(next(iter(doc.bodies.values())))["bbox"]
-    assert bb[0][0] == pytest.approx(-5.5) and bb[1][0] == pytest.approx(5.5)
-    assert bb[0][1] == pytest.approx(-3.5) and bb[1][1] == pytest.approx(3.5)
+    assert _vols('linear_extrude(2) text("H", size=7, font="pixel");') == [34.0]
+    assert _vols('linear_extrude(2) text("h", size=7, font="Pixel");') == [34.0]  # lower case draws as the capital
+    assert _vols('linear_extrude(2) text(" H", size=7, font="pixel");') == [34.0]
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,-_+=!?:;/()[]{}<>*#%&@$|~^`"
-    assert len(_vols(f'linear_extrude(1) text("{letters}", 7);')) >= 1  # none of them fails to build
+    assert len(_vols(f'linear_extrude(1) text("{letters}", 7, font="pixel");')) >= 1  # every letter builds
+    bb = _bbox('linear_extrude(1) text("AB", size=7, font="pixel", halign="center", valign="center");')
+    assert bb[0][:2] == [-5.5, -3.5] and bb[1][:2] == [5.5, 3.5]
 
 
-def test_text_unknown_characters_and_limit():
-    assert _vols('linear_extrude(2) text("\u00e9", size=7);') == _vols('linear_extrude(2) text("?", size=7);')
+def test_text_in_the_kernel_font():
+    bb = _bbox('linear_extrude(1) text("H", size=10);')
+    assert bb[0][1] == pytest.approx(0, abs=1e-6) and bb[1][1] == pytest.approx(9.55)  # capitals as tall as the reference
+    assert 0 < bb[0][0] < 2  # starts just right of the origin, like the language's own layout
+    right = _bbox('linear_extrude(1) text("H", size=10, halign="right", valign="top");')
+    assert right[1][1] == pytest.approx(0, abs=1e-6) and right[1][0] < 0
+    low = _bbox('linear_extrude(1) text("g", size=10, valign="bottom");')
+    assert low[0][1] == pytest.approx(0, abs=1e-6)
+    wide = _bbox('linear_extrude(1) text("HH", size=10, spacing=2);')
+    assert wide[1][0] - wide[0][0] > _bbox('linear_extrude(1) text("HH", size=10);')[1][0] + 5
+    tall = _bbox('linear_extrude(1) text("HH", size=10, direction="ttb");')
+    assert tall[1][1] - tall[0][1] > 20
+    assert len(load('linear_extrude(1) text("Ag 08 é", 5);').bodies) == 1
+
+
+def test_text_falls_back_to_the_pixel_font_and_refuses_too_much():
+    # a character the kernel's font lacks: the pixel font draws the text (as ?)
+    assert _vols('linear_extrude(2) text("あ", size=7);') == _vols('linear_extrude(2) text("?", size=7, font="pixel");')
     with pytest.raises(K.BadParams):
         load('linear_extrude(1) text("' + "A" * 501 + '", 5);')
+    with pytest.raises(K.BadParams, match="halign"):
+        load('linear_extrude(1) text("x", halign="middle");')
+
+
+def test_function_literals_rands_chr_ord():
+    assert _vols('f = function(x) x * 2; g = function(a, b = 3) a + b; cube([f(1), g(1), is_function(f) ? 1 : 5]);') == [8.0]
+    assert _vols('function app(fn, v) = fn(v); cube(app(function(x) x + 1, 1));') == [8.0]
+    assert _vols('add = function(a) function(b) a + b; cube(add(1)(2));') == [27.0]
+    # random numbers repeat with a seed, and without one too (the import must rebuild the same shape)
+    assert _vols('r = rands(1, 3, 2, 7); cube(r[0]);') == _vols('r = rands(1, 3, 2, 7); cube(r[0]);')
+    assert _vols('r = rands(2, 2, 1); cube(r[0]);') == [8.0]
+    assert _vols('cube(len(chr([72, 105])) + ord("A") - 65);') == [8.0]
+    with pytest.raises(K.BadParams, match="only functions"):
+        load('x = [3]; cube(x[0](1));')
+
+
+def test_resize():
+    assert _vols('resize([10, 20, 30]) cube(1);') == [6000.0]
+    assert _vols('resize([10, 0, 0], auto=true) cube([1, 2, 3]);') == [6000.0]
+    assert _vols('resize([10, 0, 0]) cube([1, 2, 3]);') == [60.0]
+    assert _vols('linear_extrude(1) resize([4, 2]) circle(1);') == [round(math.pi * 2, 4)]
+
+
+def test_minkowski():
+    a, r = 10, 1
+    assert _vols('minkowski() { cube(10, center=true); sphere(1); }') == [pytest.approx(a**3 + 6*a*a*r + 3*math.pi*a*r*r + 4/3*math.pi*r**3, rel=1e-5)]
+    assert _vols('minkowski() { cube([10, 10, 1]); cylinder(r=2, h=1); }') == [pytest.approx(2 * (100 + 40 * 2 + math.pi * 4), rel=1e-5)]
+    assert _vols('linear_extrude(1) minkowski() { square(10); circle(1); }') == [pytest.approx(100 + 40 + math.pi, rel=1e-5)]
+    assert _vols('minkowski() { cube(2); cube(1); }') == [27.0]
+    assert _vols('minkowski() { sphere(1); sphere(2); }') == [pytest.approx(4/3*math.pi*27, rel=1e-5)]
+    with pytest.raises(K.BadParams, match="convex"):
+        load('minkowski() { difference() { cube(4); cube(2); } cube(1); }')
+
+
+def test_projection():
+    assert _vols('linear_extrude(1) projection(cut=true) translate([0, 0, -1]) cylinder(r=2, h=3);') == [pytest.approx(4 * math.pi, rel=1e-5)]
+    # a through hole shows in the shadow, a blind one does not; curved outlines are faceted
+    assert _vols('linear_extrude(1) projection() difference() { cube(10); translate([5, 5, -1]) cylinder(r=2, h=20); }') == [pytest.approx(100 - 4 * math.pi, rel=2e-3)]
+    assert _vols('linear_extrude(1) projection() difference() { cube(10); translate([5, 5, 5]) cylinder(r=2, h=20); }') == [100.0]
+    assert _vols('linear_extrude(1) projection() sphere(5);') == [pytest.approx(25 * math.pi, rel=3e-3)]
+    with pytest.raises(K.BadParams, match="nothing"):
+        load('linear_extrude(1) projection(cut=true) translate([0, 0, 5]) cube(1);')
+
+
+def test_linear_extrude_twist_and_scale():
+    assert _vols('linear_extrude(height=10, twist=90) square(4, center=true);') == [pytest.approx(160, rel=1e-5)]
+    assert _vols('linear_extrude(height=10, scale=0.5) square(4, center=true);') == [pytest.approx(16 * 10 * (1 + 0.5 + 0.25) / 3, rel=1e-5)]
+    assert _vols('linear_extrude(height=10, scale=0) square(4, center=true);') == [pytest.approx(160 / 3, rel=1e-4)]
+    assert _vols('linear_extrude(height=10, scale=[2, 1]) square(4, center=true);') == [pytest.approx(240, rel=1e-5)]
+    assert _vols('linear_extrude(height=10, scale=[2, 1], twist=30) square(4, center=true);') == [pytest.approx(240, rel=1e-5)]
+    # the top turns clockwise seen from above (a positive twist)
+    top = _bbox('linear_extrude(height=10, twist=45) square([4, 0.5]);')
+    assert top[0][1] < -1
